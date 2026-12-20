@@ -13,7 +13,7 @@ Create a separate branch in each upstream checkout before applying:
    git -C <WTLIntelGfx> apply --check patches/xegfx-mux.patch
    git -C <WTLIntelGfx> apply patches/xegfx-mux.patch
    ```
-   Changes: `xg_display_s3.c`, `xg_i915.h`, `xg_kext.cpp`, `XeGfxIntelFB/intelfb.cpp`, and `XeGfxAccel/accel/xeflip_glue.inc` (`debug.nvaccel_xeflip_panel_park`).
+   Changes: `xg_display_s3.c`, `xg_display_extdp.c`, `xg_extdp.h`, `xg_extdp_xnu.cpp`, `xg_i915.h`, `xg_kext.cpp`, `XeGfxIntelFB/intelfb.cpp`, `XeGfxExtFB/extfb.cpp`, `XeGfxAccel/accel/xeflip_core.h`, and `XeGfxAccel/accel/xeflip_glue.inc` (`debug.nvaccel_xeflip_panel_park`, Stage 4 `8 x 40 MiB` GGTT slot reservation via `xegfx-xeflip-ggtt-slots`, Pipe C `l10r` and replug reset, `kIOHardwareCursorAttribute` + placeholder timing/scanout, and `AppleBacklightDisplay` reconfig burst filtering).
 
 2. `patches/nullmoth-nvrm-mux.patch` plus `patches/extra/nvrm/nvrm_mux_probe.{c,h}` (base: `nullmoth` `f2ca179` / 3.4.1):
    ```bash
@@ -21,7 +21,7 @@ Create a separate branch in each upstream checkout before applying:
    git -C <nullmoth> apply patches/nullmoth-nvrm-mux.patch
    cp patches/extra/nvrm/nvrm_mux_probe.c patches/extra/nvrm/nvrm_mux_probe.h <nullmoth>/kexts/NVRM/
    ```
-   Changes: `NVRM` ACPI `MXID`/`LRST`, `debug.nvrm_mux_state` / `debug.nvrm_mux_ctrl` (`dpy_longpulse_on/off`), and `NVRMFB` `debug.nvrmfb_hotplug`, `debug.nvrmfb_mux_blank`, 65% eDP AUX startup floor, `fKva` zeroing on mode switch/reconnect, and solid/blue-lifted fade LUT filtering.
+   Changes: `NVRM` ACPI `MXID`/`LRST`, `debug.nvrm_mux_state` / `debug.nvrm_mux_ctrl` (`dpy_longpulse_on/off`), RTD3 `gpuResume()` `dpy_longpulse_off` suppression when `nvrmmux=arm` and `MXDS == 1`, and `NVRMFB` `pre=2` offline FB slots under `nvrmmux=arm`, `!fDpyLost` wake-retry guards, `debug.nvrmfb_hotplug`, `debug.nvrmfb_mux_blank`, 65% eDP AUX startup floor, `fKva` zeroing on mode switch/reconnect, and solid/blue-lifted fade LUT filtering.
 
 3. `patches/620-mux-probe.patch` (base: NVIDIA `open-gpu-kernel-modules 620.70.06`):
    ```bash
@@ -36,7 +36,7 @@ Create a separate branch in each upstream checkout before applying:
    git -C <LegionHybrid> apply --check patches/legionhybrid-mux.patch
    git -C <LegionHybrid> apply patches/legionhybrid-mux.patch
    ```
-   Changes: `mux status|igpu|dgpu|lrst 0|1|2`, `debug.legionhybrid_mux_state`, and 5-slot `sCacheVt0` cache inside `lhResolveNvFbFunc()`.
+   Changes: `mux status|igpu|dgpu|lrst 0|1|2`, `debug.legionhybrid_mux_state` with read-only `EDP1.MXDS(0)` refresh in `start()` and sysctl reads, `nvAnyFbOpenedByWindowServer()` wait before dGPU wake, and 5-slot `sCacheVt0` cache inside `lhResolveNvFbFunc()`.
 
 ## 2. Boot-args
 
@@ -59,7 +59,7 @@ bash legion-mux-menu/build.sh
 
 ## 4. Install kexts and rebuild AuxKC
 
-Copy rebuilt `NVRM.kext`, `NVRMFB.kext`, `XeGfx.kext`, `XeGfxIntelFB.kext`, and `XeGfxAccel.kext` to `/Library/Extensions/` (`root:wheel`, `chmod -R go-w`, remove any `._*` files and quarantine xattrs). Copy `LegionHybrid.kext` to `<EFI>/EFI/OC/Kexts/` with `COPYFILE_DISABLE=1`.
+Copy rebuilt `NVRM.kext`, `NVRMFB.kext`, `XeGfx.kext`, `XeGfxIntelFB.kext`, `XeGfxExtFB.kext`, and `XeGfxAccel.kext` to `/Library/Extensions/` (`root:wheel`, `chmod -R go-w`, remove any `._*` files and quarantine xattrs). Copy `LegionHybrid.kext` to `<EFI>/EFI/OC/Kexts/` with `COPYFILE_DISABLE=1`.
 
 On macOS 26.7.3 without a KDK installed, run in `bash`:
 

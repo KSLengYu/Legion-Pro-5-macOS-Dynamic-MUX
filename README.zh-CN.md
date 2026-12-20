@@ -27,6 +27,15 @@
 - **内屏切独显后，核显外接显示器移动窗口撕裂**：旧版 `legion-mux` 全局写入 `debug.nvaccel_xeflip=0`，导致 Pipe C（`2560x1440@144 Hz`）从零拷贝 GGTT 翻页退回 CPU `memcpy`（单帧 1.6-11.0 ms）。改为 `debug.nvaccel_xeflip_panel_park`，只停用 Pipe A 且阻止 Pipe A 误占 `gXfExtPipe`。
 - **内屏偶发闪一下深蓝色**：`NVRMFB` 此前在首帧 `flipToMemory #1` 前约 1.85 s 就点亮了 eDP 背光，且只拦截全黑 LUT（`XeGfxExtFB` 直接忽略 `setGammaTable`，因此仅内屏出现）。现加入 `debug.nvrmfb_mux_blank`、`switchMode`/`reflip` 清零 `fKva`、`xg_display_s3.c` 切换前 0 nits 黑幕，以及 `nvrmSetGamma()` 6000 ms 内纯色/偏蓝淡变 LUT 拦截。
 
+## v1.0.1 改动
+
+- **核显插回独显外屏时 WindowServer 崩溃（`CoreDisplay::displayConnectChange+56/+60`）**：`NVRMFB` 在 `nvrmmux=arm` 下预启 2 个离线 FB 槽位，`LegionHybrid` 等待 WindowServer 打开 FB 后再拉起独显。
+- **独显启动后插到核显外屏有背光无画面（`0xe00002be`）**：`XeGfxExtFB` 响应 `kIOHardwareCursorAttribute`，并在空启动时发布占位 `NVRMTiming` 与 scanout 缓冲，绕过 macOS 26 `IOFramebuffer::open()` 离线路径未清 `%r13d` 的问题。
+- **独显 RTD3 从 `D3cold` 唤醒到 `D0` 出现幽灵内屏 eDP `0x100`**：`NVRM` 在 `nvrmmux=arm` 且 `MXDS == 1` 时于 `gpuResume()` 发送 `dpy_longpulse_off`，`NVRMFB` 对已断开的 `fb0` 用 `!fDpyLost` 拦住唤醒重试。
+- **开机后 `LegionMuxMenu` 显示切换不可用**：`LegionHybrid` 在 `start()` 与 sysctl 读取时只读查询 `EDP1.MXDS(0)` 刷新 `debug.legionhybrid_mux_state`。
+- **核显外屏 Pipe C（`2560x1440@144 Hz`）撕裂**：`XeGfx` 在 Stage 4 预留 8 个 40 MiB `PIN_NOEVICT` GGTT `drm_mm_node` 槽位（Pipe A 4 个 + Pipe C 4 个，经 `IGPU` 属性 `xegfx-xeflip-ggtt-slots` 发布），`XeGfxAccel` 直接使用不再扫洞；Pipe C 补齐 `l10r` 10-bit 支持及同分辨率热插拔复连重置。
+- **内屏 OLED 亮度在开机、切换 HiDPI 与热插拔时掉回 `3/1024` 或 `0`**：`XeGfxIntelFB` 在 `AppleBacklightDisplay` 上忽略 `linear-*` 写回（保留普通 `AppleDisplay` 路径），屏蔽重配窗口内的伪 `brightness = 0` 熄屏和极低 `brightness-probe` 写回，并在 `xifbBlPublish()` 同步回写线性参数。
+
 ## 实测数据（16IAX10，macOS 26.7.3）
 
 - 核显与 RTX 5070 状态下确认显示各自独立的 macOS 壁纸；全部切换中 WindowServer PID `207` 未重启。
@@ -35,6 +44,7 @@
 - 切回核显后：`debug.nvaccel_xeflip_panel_park=0`，内屏 Pipe A `flips` 从 `633` 增至 `663`，`debug.xeintelfb_brightness` 保持 `264-266`，`debug.xeintelfb_hw_hz` 空闲 `6000`、活跃 `16519-16520`。
 - `debug.nvrmfb_mux_blank` 在 `to-dgpu` 后 `t=0` 至 `t=1.6 s` 保持 `1`，`t=2.0 s` 自动释放为 `0`（早于 3000 ms 看门狗）。
 - 连续 2 轮 `toggle` 往返均为 `RC=0`，0 个新增崩溃报告。
+- `v1.0.1` 独显启动 -> 核显热插拔 -> 独显热插拔及 MUX 热切：0 次 WindowServer 崩溃；`debug.nvaccel_xeflip=1`，`4+4` 组 `i915-reserved` GGTT 槽位（`81000000 83800000 86000000 88800000` 和 `8b000000 8d800000 90000000 92800000`）；Pipe C `debug.nvaccel_xeflip_ext_flips=1975`、`debug.xegfx_iop_ok_h1=1975`（`debug.nvaccel_xeflip_copied=0`）；`debug.xeintelfb_brightness` 保持 `549`（`563/1024`，NVRAM `3%02`，`debug.xeintelfb_blank=0`）。
 
 ## 安全门控
 
@@ -59,7 +69,6 @@ bash legion-mux-menu/build.sh
 
 - `16IAX10` 只有路径 B（ACPI 直切 `PS8371` + `dpy_longpulse_on/off`）可用；GSP 原生 MUX 返回 `NV_ERR_NOT_SUPPORTED`（`0x56`）。
 - 早期测试在 `14:15:46`、`14:41:20`、`15:03:15` 各出现过 1 次 `CoreDisplayXPCService` 崩溃报告，最近 2 轮连续 `toggle` 未复现。
-- 最近一次测试中 `NVRM-fb:` 内核日志未出现在 `log show` 或 `dmesg` 输出里（原因未查），`mux_blank` 释放时序通过 `sysctl` 轮询确认。
 - 非交互 `ssh` 的默认 `PATH` 不含 `/usr/local/bin`，脚本调用需写全路径 `/usr/local/bin/legion-mux`。
 - 仓库与 Release 不附带预编译 kext，需自行打补丁编译。
 - 仅在 Lenovo Legion Pro 5 2025（`16IAX10`）+ 三星 `ATNA60HS01-0` + `PS8371` 上测过。

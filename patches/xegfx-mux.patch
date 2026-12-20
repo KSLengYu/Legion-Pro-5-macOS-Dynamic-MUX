@@ -1,5 +1,33 @@
+diff --git a/kexts/XeGfxAccel/accel/xeflip_core.h b/kexts/XeGfxAccel/accel/xeflip_core.h
+index 82d22f6..42d6ebe 100644
+--- a/kexts/XeGfxAccel/accel/xeflip_core.h
++++ b/kexts/XeGfxAccel/accel/xeflip_core.h
+@@ -359,9 +359,13 @@ static int xf_lookup(struct xf *x, xf_u64 key)
+ static int xf_pick(struct xf *x)
+ {
+ 	int i, best = -1;
++	xf_u32 live = 0;
+ 
++	if (x->bar && x->pipe >= 0 && x->pipe < 4)
++		live = xf_rd(x->bar, XF_PLANE_SURFLIVE(x->pipe)) & ~0xfffu;
+ 	for (i = 0; i < XF_SLOTS; i++) {
+-		if (x->s[i].state == 2 || xf_slot_addr(x, i) == x->front)
++		xf_u32 addr = xf_slot_addr(x, i);
++		if (x->s[i].state == 2 || addr == x->front || (live && addr == live))
+ 			continue;
+ 		if (best < 0 || x->s[i].lru < x->s[best].lru)
+ 			best = i;
+@@ -602,7 +606,7 @@ static int xf_home(struct xf *x)
+  * (stale data), '#' real entries, 's' a slot.
+  */
+ #define XF_PLACE_LO		0x08000000u
+-#define XF_PLACE_HI		0xf0000000u
++#define XF_PLACE_HI		0xfa000000u
+ #define XF_PLACE_MID		0xb8000000u
+ #define XF_PLACE_MAX		((XF_PLACE_HI - XF_PLACE_LO) / XF_SLOT_STRIDE)
+ #define XF_MAP_CHUNKS		64
 diff --git a/kexts/XeGfxAccel/accel/xeflip_glue.inc b/kexts/XeGfxAccel/accel/xeflip_glue.inc
-index 2dbb103..e79d7f2 100644
+index 2dbb103..b072e7d 100644
 --- a/kexts/XeGfxAccel/accel/xeflip_glue.inc
 +++ b/kexts/XeGfxAccel/accel/xeflip_glue.inc
 @@ -13,6 +13,7 @@
@@ -10,7 +38,82 @@ index 2dbb103..e79d7f2 100644
  static volatile int gXfShuttingDown = 0;
  static int gXfShutdownCount = 0;
  static volatile int gXfRestoreOnWake = 0;
-@@ -190,6 +191,43 @@ static int nvxeflip_sysctl SYSCTL_HANDLER_ARGS
+@@ -120,6 +121,47 @@ static void xfPlaceNow(void)
+     }
+     for (int i = 0; i < XF_SLOTS; i++) xfRelease(i);
+     gXf.bar = (volatile xf_u8 *)gXeMmio->getVirtualAddress(); gXf.pte = gXfPte;
++    if (a && a->fPCI) {
++        OSObject *prop = a->fPCI->copyProperty("xegfx-xeflip-ggtt-slots");
++        OSData *data = OSDynamicCast(OSData, prop);
++        if (data && data->getLength() >= (unsigned)(2 * XF_SLOTS * sizeof(xf_u32))) {
++            const xf_u32 *resSlots = (const xf_u32 *)data->getBytesNoCopy();
++            bool valid = true;
++            for (int i = 0; i < 2 * XF_SLOTS; i++) {
++                if (!resSlots[i] || (resSlots[i] & 0xfffu)) { valid = false; break; }
++            }
++            if (valid) {
++                gXf.scratch = 0; gXf.scratch_known = 0; gXf.placed = 1;
++                for (int i = 0; i < XF_SLOTS; i++) {
++                    gXf.base[i] = resSlots[i];
++                    gXf.s[i].key = 0; gXf.s[i].lru = 0; gXf.s[i].pages = 0; gXf.s[i].state = 0; gXf.s[i].clear = 0;
++                }
++                snprintf(gXfGgtt, sizeof gXfGgtt, "4 slot(s) %08x %08x %08x %08x; scratch 0; i915-reserved",
++                         gXf.base[0], gXf.base[1], gXf.base[2], gXf.base[3]);
++                IOLockUnlock(l);
++                if (IOLock *el = xfExtLock()) {
++                    IOLockLock(el);
++                    for (int i = 0; i < XF_SLOTS; i++) xfExtRelease(i);
++                    gXfExt.bar = (volatile xf_u8 *)gXeMmio->getVirtualAddress();
++                    gXfExt.pte = gXfExtPte;
++                    gXfExt.pipe = gXfExtPipe;
++                    gXfExt.scratch = 0; gXfExt.scratch_known = 0; gXfExt.placed = 1;
++                    for (int i = 0; i < XF_SLOTS; i++) {
++                        gXfExt.base[i] = resSlots[XF_SLOTS + i];
++                        gXfExt.s[i].key = 0; gXfExt.s[i].lru = 0; gXfExt.s[i].pages = 0; gXfExt.s[i].state = 0; gXfExt.s[i].clear = 0;
++                    }
++                    snprintf(gXfExtGgtt, sizeof gXfExtGgtt, "4 slot(s) %08x %08x %08x %08x; i915-reserved",
++                             gXfExt.base[0], gXfExt.base[1], gXfExt.base[2], gXfExt.base[3]);
++                    IOLockUnlock(el);
++                }
++                if (prop) prop->release();
++                ALOG("xeflip: GGTT reserved: %s | ext: %s", gXfGgtt, gXfExtGgtt);
++                gXfLogs = 0;
++                return;
++            }
++        }
++        if (prop) prop->release();
++    }
+     char map[XF_MAP_CHUNKS + 1]; int cand = 0, uni = 0;
+     const uint64_t t0 = mach_absolute_time();
+     const int n = xf_place(&gXf, map, &cand, &uni);
+@@ -134,7 +176,25 @@ static void xfPlaceNow(void)
+         gXfExt.pte = gXfExtPte;
+         gXfExt.pipe = gXfExtPipe;
+         char emap[XF_MAP_CHUNKS + 1]; int ecand = 0, euni = 0;
+-        const int en = xf_place_avoid(&gXfExt, gXf.base, XF_SLOTS, emap, &ecand, &euni);
++        int en = xf_place_avoid(&gXfExt, gXf.base, XF_SLOTS, emap, &ecand, &euni);
++        if (en < 2 && n >= 4) {
++            IOLockLock(l);
++            int donateIdx = XF_SLOTS - 1;
++            while (en < 2 && donateIdx >= 2) {
++                const xf_u32 donated = gXf.base[donateIdx];
++                if (donated) {
++                    gXf.base[donateIdx] = 0;
++                    gXf.s[donateIdx].state = 2;
++                    gXfExt.base[en] = donated;
++                    gXfExt.s[en].state = 0;
++                    en++;
++                }
++                donateIdx--;
++            }
++            snprintf(gXfGgtt, sizeof gXfGgtt, "%d slot(s) %08x %08x %08x %08x; scratch %llx; %d/%d ranges free; %llu ms; map %s",
++                     donateIdx + 1, gXf.base[0], gXf.base[1], gXf.base[2], gXf.base[3], gXf.scratch, uni, cand, ns / 1000000ull, map);
++            IOLockUnlock(l);
++        }
+         snprintf(gXfExtGgtt, sizeof gXfExtGgtt, "%d slot(s) %08x %08x %08x %08x; %d/%d free",
+                  en, gXfExt.base[0], gXfExt.base[1], gXfExt.base[2], gXfExt.base[3], euni, ecand);
+         IOLockUnlock(el);
+@@ -190,6 +250,43 @@ static int nvxeflip_sysctl SYSCTL_HANDLER_ARGS
  SYSCTL_PROC(_debug, OID_AUTO, nvaccel_xeflip, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
              nvxeflip_sysctl, "I", "1 = the Intel panel scans WindowServer's composited surface directly (no copy; "
              "places the slots first); 0 = copy every frame (default)");
@@ -54,7 +157,7 @@ index 2dbb103..e79d7f2 100644
  SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_scaler, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipScaler, 0,
             "1 = enable Display 14 hardware plane scaler for non-native HiDPI surfaces; 0 = CPU scaled copy fallback");
  SYSCTL_STRING(_debug, OID_AUTO, nvaccel_xeflip_ggtt, CTLFLAG_RD | CTLFLAG_LOCKED, gXfGgtt, sizeof gXfGgtt,
-@@ -222,7 +260,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_shutdowns, CTLFLAG_RD | CTLFLAG_LOCK
+@@ -222,7 +319,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_shutdowns, CTLFLAG_RD | CTLFLAG_LOCK
  
  static void nvXeFlipSysctls(void)
  {
@@ -63,7 +166,7 @@ index 2dbb103..e79d7f2 100644
      sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_last_why); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_map_us);
      sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_flip_us);  sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scale_us); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scale_flush); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_threads); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_flip); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_flips);
      sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_maps);     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_homes);
-@@ -376,7 +414,7 @@ fail:
+@@ -376,7 +473,7 @@ fail:
  // true: the frame is on the panel (or kept back); false: copy it as before
  static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVDisplayPipe *pipe)
  {
@@ -72,7 +175,7 @@ index 2dbb103..e79d7f2 100644
      if (!gXeMmio && a->fPCI) gXeMmio = a->fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
      if (!gXeMmio || gXeMmio->getLength() < 0x1000000) return xfNo(-8);
      const unsigned fmt = s->getPixelFormat();
-@@ -392,6 +430,7 @@ static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface
+@@ -392,6 +489,7 @@ static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface
      xf_u32 pw = 0, ph = 0, ppitch = 0;
      const int p = xf_pipe_native(bar, &pw, &ph, &ppitch);
      if (p < 0) return xfNo(p);
@@ -80,7 +183,62 @@ index 2dbb103..e79d7f2 100644
      if (gXf.boot && gXf.boot_stride) ppitch = (gXf.boot_stride & 0x7ffu) * 64u;
      const bool scaled = (W != pw || H != ph || P != ppitch);
      const bool hwScaleOk = scaled && gXeFlipScaler && (xf_pipe_find(bar, (xf_u32)W, (xf_u32)H, (xf_u32)P, 1) >= 0);
-@@ -689,6 +728,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVD
+@@ -620,12 +718,23 @@ static bool nvXeFlipAsyncEnsureWorker(void)
+     OSCompareAndSwap(1, 0, &gXfAsInit);
+     return false;
+ }
++static int xfExtUsableCount(void)
++{
++    int ok = 0;
++    if (gXfExt.placed) {
++        for (int i = 0; i < XF_SLOTS; i++)
++            if (gXfExt.base[i] && gXfExt.s[i].state != 2) ok++;
++    }
++    return ok;
++}
+ static bool nvXeFlipExtRunSync(NVAccel *a, IOService *fb, IOSurface *s)
+ {
+-    if (!gXeFlip || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || !s || !a || !gXfExt.placed) return false;
++    if (!gXeFlip || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || !s || !a || !gXfExt.placed || xfExtUsableCount() < 2) return false;
+     if (!gXeMmio && a->fPCI) gXeMmio = a->fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+     if (!gXeMmio || gXeMmio->getLength() < 0x1000000) return false;
+-    if (s->getPixelFormat() != 0x42475241u) return false;
++    const unsigned fmt = s->getPixelFormat();
++    const int is10 = (fmt == 0x6c313072u) ? 1 : 0;
++    if (fmt != 0x42475241u && !is10) return false;
+     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+     if (!W || !H || P < 4 * W || (P & 63)) return false;
+     IOMemoryDescriptor *md = s->getMemoryDescriptor();
+@@ -646,7 +755,10 @@ static bool nvXeFlipExtRunSync(NVAccel *a, IOService *fb, IOSurface *s)
+     IOLock *el = xfExtLock();
+     if (!el) return false;
+     IOLockLock(el);
+-    if (gXfExt.pipe != extPipe || (gXfExt.boot && (gXfExt.panel_w != pw || gXfExt.panel_h != ph))) {
++    const xf_u32 hwSurf = xf_rd(bar, XF_PLANE_SURF(extPipe)) & ~0xfffu;
++    const xf_u32 hwLive = xf_rd(bar, XF_PLANE_SURFLIVE(extPipe)) & ~0xfffu;
++    const bool pipeReset = (gXfExt.boot && hwSurf != gXfExt.front && hwLive == hwSurf && xf_slot_of(&gXfExt, hwLive) < 0);
++    if (pipeReset || gXfExt.pipe != extPipe || (gXfExt.boot && (gXfExt.panel_w != pw || gXfExt.panel_h != ph))) {
+         for (int j = 0; j < XF_SLOTS; j++) xfExtRelease(j);
+         gXfExt.boot = 0; gXfExt.front = 0; gXfExt.wm_saved = 0; gXfExt.scaler_on = 0;
+     }
+@@ -675,11 +787,13 @@ static bool nvXeFlipExtRunSync(NVAccel *a, IOService *fb, IOSurface *s)
+         if (mr != XF_OK) { md->complete(); IOLockUnlock(el); return false; }
+         md->retain(); gXfExtMd[i] = md;
+         gXfExtGeo[i][0] = W; gXfExtGeo[i][1] = H; gXfExtGeo[i][2] = P;
+-        gXfExtIs10[i] = 0;
++        gXfExtIs10[i] = is10;
+     }
++    gXfExtIs10[i] = is10;
+     const bool canAsync = gXeFlipAsyncFlip && gXfExt.boot && gXfExt.front != gXfExt.boot &&
+-                          gXfExt.cur_w == (xf_u32)W && gXfExt.cur_h == (xf_u32)H && gXfExt.cur_pitch == (xf_u32)P;
+-    const int r = canAsync ? xf_flip_async(&gXfExt, i) : xf_flip_scaled(&gXfExt, i, (xf_u32)W, (xf_u32)H, (xf_u32)P, 0);
++                          gXfExt.cur_w == (xf_u32)W && gXfExt.cur_h == (xf_u32)H && gXfExt.cur_pitch == (xf_u32)P &&
++                          gXfExt.cur_10bit == is10;
++    const int r = canAsync ? xf_flip_async(&gXfExt, i) : xf_flip_scaled(&gXfExt, i, (xf_u32)W, (xf_u32)H, (xf_u32)P, is10);
+     if (r == XF_OK) gXfExtFb = fb;
+     IOLockUnlock(el);
+     if (r == XF_OK) { OSAddAtomic64(1, &gCntXfExtFlips); return true; }
+@@ -689,6 +803,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVD
  {
      if (__atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE)) return false;
      if (head == 1) return nvXeFlipExtRunSync(a, fb, s);
@@ -88,11 +246,123 @@ index 2dbb103..e79d7f2 100644
      if (!gXeFlip || !gXeFlipAsyncWorker || head != 4 || !s || !a || !fb || !pipe ||
          (s->getPixelFormat() != 0x42475241u && s->getPixelFormat() != 0x6c313072u) || !gXf.boot || gXf.front == gXf.boot)
          return nvXeFlipRunSync(a, fb, head, s, pipe);
+@@ -741,6 +856,12 @@ static void nvXeFlipShutdown(bool permanent)
+         if (xfHomeWithCopy(NVAccel::gAccel)) {
+             for (int i = 0; i < XF_SLOTS; i++) xfRelease(i);
+             xf_forget(&gXf);
++            if (!permanent) {
++                for (int i = 0; i < XF_SLOTS; i++) {
++                    if (gXf.base[i]) { gXf.s[i].state = 0; gXf.s[i].pages = 0; }
++                }
++                gXf.boot = 0; gXf.front = 0; gXf.wm_saved = 0; gXf.scaler_on = 0;
++            }
+         }
+         IOLockUnlock(l);
+     }
+@@ -750,6 +871,12 @@ static void nvXeFlipShutdown(bool permanent)
+         if (gXfExt.bar && gXfExt.boot) (void)xf_home(&gXfExt);
+         for (int i = 0; i < XF_SLOTS; i++) xfExtRelease(i);
+         xf_forget(&gXfExt);
++        if (!permanent) {
++            for (int i = 0; i < XF_SLOTS; i++) {
++                if (gXfExt.base[i]) { gXfExt.s[i].state = 0; gXfExt.s[i].pages = 0; }
++            }
++            gXfExt.boot = 0; gXfExt.front = 0; gXfExt.wm_saved = 0; gXfExt.scaler_on = 0;
++        }
+         IOLockUnlock(el);
+     }
+     OSIncrementAtomic(&gXfShutdownCount);
+diff --git a/kexts/XeGfxExtFB/extfb.cpp b/kexts/XeGfxExtFB/extfb.cpp
+index d171a78..4d817c6 100644
+--- a/kexts/XeGfxExtFB/extfb.cpp
++++ b/kexts/XeGfxExtFB/extfb.cpp
+@@ -671,6 +671,8 @@ XeGfxIntelExtFramebuffer::start(IOService *provider)
+ 	rebuildModesLocked();
+ 	if (fActive)
+ 		publishTimingLocked(fInfo.active_mode);
++	else if (fModeCount > 0)
++		publishTimingLocked(fModes[0].timing);
+ 	updateStatusLocked();
+ 	IOLockUnlock(fLock);
+ 
+@@ -1103,6 +1105,10 @@ XeGfxIntelExtFramebuffer::getAttribute(IOSelect attr, uintptr_t *value)
+ 		if (value) *value = 1;
+ 		return kIOReturnSuccess;
+ 	}
++	if (attr == kIOHardwareCursorAttribute) {
++		if (value) *value = 0;
++		return kIOReturnSuccess;
++	}
+ 	return IOFramebuffer::getAttribute(attr, value);
+ }
+ 
+@@ -1284,18 +1290,31 @@ XeGfxIntelExtFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wait,
+ 		if (!r || r->version != NVRM_VRAM_ABI_VERSION)
+ 			return kIOReturnBadArgument;
+ 		IOLockLock(fLock);
+-		if (!fInfo.scanout_kva || !fInfo.width || !fInfo.height || !fInfo.pitch) {
++		if (!fInfo.scanout_kva) {
++			IOLockUnlock(fLock);
++			return kIOReturnNotReady;
++		}
++		uint32_t w = fInfo.width;
++		uint32_t h = fInfo.height;
++		uint32_t p = fInfo.pitch;
++		if (!w || !h || !p) {
++			w = 1920u;
++			h = 1080u;
++			p = (w * 4u + 63u) & ~63u;
++		}
++		unsigned long long bytes = (unsigned long long)p * h;
++		if (fInfo.scanout_bytes && bytes > fInfo.scanout_bytes) {
+ 			IOLockUnlock(fLock);
+ 			return kIOReturnNotReady;
+ 		}
+ 		r->handle = fInfo.scanout_md;
+ 		r->kva = fInfo.scanout_kva;
+ 		r->phys = fInfo.scanout_phys ? fInfo.scanout_phys : (0x100000000ULL + (uint64_t)fInfo.surf_ggtt);
+-		r->actualSize = (unsigned long long)fInfo.pitch * fInfo.height;
+-		r->size = r->actualSize;
+-		r->width = fInfo.width;
+-		r->height = fInfo.height;
+-		r->pitch = fInfo.pitch;
++		r->actualSize = bytes;
++		r->size = bytes;
++		r->width = w;
++		r->height = h;
++		r->pitch = p;
+ 		IOLockUnlock(fLock);
+ 		return kIOReturnSuccess;
+ 	}
 diff --git a/kexts/XeGfxIntelFB/intelfb.cpp b/kexts/XeGfxIntelFB/intelfb.cpp
-index f24cfd2..beddead 100644
+index f24cfd2..b141371 100644
 --- a/kexts/XeGfxIntelFB/intelfb.cpp
 +++ b/kexts/XeGfxIntelFB/intelfb.cpp
-@@ -527,6 +527,18 @@ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_hw_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLA
+@@ -452,6 +452,7 @@ static bool xifbBlSetRaw(uint32_t v)
+     return true;
+ }
+ static void xifbBlPublish(uint32_t v);   // the display's own record of the level (below, with the handler)
++static void xifbUnblankIfNeeded(const char *why, uint32_t v);
+ static bool xifbBlSet(uint32_t v)
+ {
+     if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
+@@ -467,6 +468,7 @@ static int xifb_brightness_sysctl SYSCTL_HANDLER_ARGS
+     const int e = sysctl_handle_int(oidp, &v, 0, req);
+     if (e || !req->newptr) return e;
+     if (v < 0 || v > 1000) return EINVAL;
++    if (v > 0) xifbUnblankIfNeeded("sysctl brightness", (uint32_t)v);
+     return xifbBlSet((uint32_t)v * XIFB_BL_MAX / 1000) ? 0 : ENXIO;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, xifb_brightness_sysctl, "I",
+@@ -500,6 +502,7 @@ class XeGfxIntelFramebuffer;
+ static XeGfxIntelFramebuffer *gXifbMain = nullptr;
+ static int gCurScale = 1;
+ static int gPanelBlank = 0;
++static uint64_t gBlReconfigAt = 0;
+ static int g10Bit = 1;
+ static int gProMotion = 1;
+ static int gRrHw = 1;
+@@ -527,6 +530,18 @@ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_hw_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLA
              0, 0, xifb_hw_hz_sysctl, "I", "live measured Pipe A frame counter rate * 100 (e.g. 16500 = 165.00 Hz)");
  SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_cur_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
              0, 0, xifb_cur_info_sysctl, "A", "hardware cursor diagnostics (slots, ok, declined, max size)");
@@ -111,7 +381,7 @@ index f24cfd2..beddead 100644
  
  class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
      OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
-@@ -537,6 +549,9 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -537,6 +552,9 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
      IONotifier *fPmNote = nullptr;
      thread_call_t fWakeCall = nullptr;
      volatile bool fInSystemSleep = false;
@@ -121,7 +391,7 @@ index f24cfd2..beddead 100644
      int fWakeBlLevel = -1;
      IODisplayModeID fBootMode = 0, fCurMode = 0;
      IOIndex fBootDepth = 0, fCurDepth = 0;
-@@ -779,7 +794,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+@@ -779,7 +797,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
          fCurDdb = true;
      }
      void curRegs(SInt32 x, SInt32 y, bool on) {
@@ -130,7 +400,7 @@ index f24cfd2..beddead 100644
          if (fHiDpiOn && fCurW && fCurH && (fCurW != fNativeW || fCurH != fNativeH)) {
              const int64_t xn = (int64_t)x * (int64_t)fNativeW;
              const int64_t yn = (int64_t)y * (int64_t)fNativeH;
-@@ -974,8 +989,57 @@ public:
+@@ -974,8 +992,57 @@ public:
                  tag, vid, cmd, rd(0x46000), rd(0x45404), rd(0x70008), rd(0x6000c),
                  rd(XIFB_P1_CTL), rd(XIFB_P1_SURF), rd(0x70000), rd(0xc7200));
      }
@@ -189,7 +459,7 @@ index f24cfd2..beddead 100644
          if (fAllowSleep && !pciMmioAccessible()) {
              XIFBLOG("setPanelBlank(%d) skipped: PCI MMIO unavailable", (int)blank);
              fPanelBlank = blank; gPanelBlank = blank ? 1 : 0;
-@@ -1147,7 +1211,7 @@ public:
+@@ -1147,7 +1214,7 @@ public:
              else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10)) g10Bit = val10 ? 1 : 0;
              if (PE_parse_boot_argn("-xeintelfbnovrr", &novrr, sizeof novrr)) { gVrrModes = 0; gProMotion = 0; }
          }
@@ -198,7 +468,7 @@ index f24cfd2..beddead 100644
          if (fCurWanted) curArm();   // <lab> Legion: langsung siap; Zenbook: menunggu framebuffer dipindah
          if (fR && !xifbBlOff()) {   // <backlight>
              gBlRegs = fR;
-@@ -1263,12 +1327,22 @@ public:
+@@ -1263,12 +1330,22 @@ public:
              thread_call_free(fWakeCall);
              fWakeCall = nullptr;
          }
@@ -221,7 +491,7 @@ index f24cfd2..beddead 100644
          int lvl = -1;
          if (pciMmioAccessible() && (rd(0x70008) & 0x80000000u)) {
              if (fCurReady && fCurDdb &&
-@@ -1283,9 +1357,11 @@ public:
+@@ -1283,9 +1360,11 @@ public:
                  IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
              }
              if (gAuxMode == 1) {
@@ -235,7 +505,7 @@ index f24cfd2..beddead 100644
                  lvl = fWakeBlLevel >= 0 ? fWakeBlLevel : (gAuxLevel >= 0 ? gAuxLevel : 512);
                  (void)xifbBlSetRaw((uint32_t)lvl);
              }
-@@ -1343,6 +1419,35 @@ public:
+@@ -1343,6 +1422,35 @@ public:
      volatile bool fVblEnabled = false, fVblStop = false; thread_call_t fVblCall = nullptr;
      uint32_t fVblCount = 0; uint64_t fVblLastAbs = 0, fVblPeriodAbs = 0, fVblPollAbs = 0, fVblEarlyAbs = 0;
      uint64_t fVblFired = 0, fVblSynthetic = 0; int fVblToken = 0;
@@ -271,7 +541,7 @@ index f24cfd2..beddead 100644
      static void vblThunk(thread_call_param_t me, thread_call_param_t) { ((XeGfxIntelFramebuffer *)me)->vblTick(); }
      void xifbSetVblPeriod(uint32_t hz16) {
          if (!hz16) return;
-@@ -1421,7 +1526,7 @@ public:
+@@ -1421,7 +1529,7 @@ public:
      }
      void vblTick() {
          if (fVblStop) return;
@@ -280,7 +550,7 @@ index f24cfd2..beddead 100644
              uint64_t dl = 0;
              clock_interval_to_deadline(50, kMillisecondScale, &dl);
              thread_call_enter_delayed(fVblCall, dl);
-@@ -1478,6 +1583,15 @@ public:
+@@ -1478,6 +1586,15 @@ public:
      }
  public:
      IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
@@ -296,7 +566,7 @@ index f24cfd2..beddead 100644
          int off = 0;
          if (type != kIOFBVBLInterruptType || !fR || !fHz16 || PE_parse_boot_argn("-xeintelfbnovbl", &off, sizeof off))
              return IONDRVFramebuffer::registerForInterruptType(type, proc, target, ref, iref);
-@@ -1499,6 +1613,13 @@ public:
+@@ -1499,6 +1616,13 @@ public:
          return kIOReturnSuccess;
      }
      IOReturn unregisterInterrupt(void *iref) override {
@@ -310,7 +580,7 @@ index f24cfd2..beddead 100644
          if (iref != &fVblToken) return IONDRVFramebuffer::unregisterInterrupt(iref);
          fVblStop = true; fVblEnabled = false;   // a tick already running sees fVblStop first and does not re-arm
          if (fVblCall) thread_call_cancel(fVblCall);
-@@ -1507,18 +1628,34 @@ public:
+@@ -1507,18 +1631,34 @@ public:
          return kIOReturnSuccess;
      }
      IOReturn setInterruptState(void *iref, UInt32 state) override {
@@ -346,7 +616,7 @@ index f24cfd2..beddead 100644
          if (fEdidLen && attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
          if (fHiDpiOn && value) {
              if (attr == kConnectionColorModesSupported || attr == kConnectionColorMode) {
-@@ -1569,6 +1706,7 @@ public:
+@@ -1569,6 +1709,7 @@ public:
      }
      // <backlight> and a TFT panel, the other half of AppleBacklightDisplay's probe
      IOReturn getAppleSense(IOIndex ci, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
@@ -354,7 +624,15 @@ index f24cfd2..beddead 100644
          if (xifbBlGet() < 0) return IONDRVFramebuffer::getAppleSense(ci, senseType, primary, extended, displayType);
          if (senseType) *senseType = 0;
          if (primary) *primary = 0;
-@@ -1722,6 +1860,10 @@ public:
+@@ -1646,6 +1787,7 @@ public:
+         fCurMode = mode; fCurDepth = depth; fCurW = w; fCurH = h;
+         fCurHz16 = hz16; fCurVtot = vtot; fCurVblankExt = vblankExt;
+         fLastActivityAbs = mach_absolute_time();
++        clock_get_uptime(&gBlReconfigAt);
+         xifbSetVblPeriod(hz16);
+         if (fPanelBlank) setPanelBlank(false);
+         xifbApplyHardwareVTotal(vtot);
+@@ -1722,6 +1864,10 @@ public:
          return kIOReturnSuccess;
      }
      IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID displayMode, IOOptionBits *flags) override {
@@ -365,10 +643,17 @@ index f24cfd2..beddead 100644
          if (!fHiDpiOn || displayMode == fBootMode) {
              IOReturn r = IONDRVFramebuffer::connectFlags(connectIndex, displayMode, flags);
              if (r == kIOReturnSuccess && flags && fHiDpiOn)
-@@ -1833,6 +1975,19 @@ static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS
+@@ -1833,6 +1979,26 @@ static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS
      if (gXifbMain) gXifbMain->setPanelBlank(v != 0);
      return 0;
  }
++static void xifbUnblankIfNeeded(const char *why, uint32_t v)
++{
++    if (v > 0 && gPanelBlank && gXifbMain) {
++        gXifbMain->setPanelBlank(false);
++        XIFBLOG("backlight: %s = %u -> panel woken", why, (unsigned)v);
++    }
++}
 +static int xifb_mux_park_sysctl SYSCTL_HANDLER_ARGS
 +{
 +    int v = gMuxParked;
@@ -385,7 +670,34 @@ index f24cfd2..beddead 100644
  static int xifb_hw_hz_sysctl SYSCTL_HANDLER_ARGS
  {
      int v = gXifbMain ? gXifbMain->measureHwHz100() : 0;
-@@ -1903,7 +2058,9 @@ public:
+@@ -1878,12 +2044,26 @@ static void xifbBlPublish(uint32_t v)
+         const SInt32 pv = (SInt32)((uint64_t)v * pmax / XIFB_BL_MAX);
+         IODisplay::setParameter(d, gIODisplayBrightnessKey, bv);
+         IODisplay::setParameter(d, gIODisplayBrightnessProbeKey, pv);
++        const OSSymbol *linKeys[] = {
++            gIODisplayLinearBrightnessKey,
++            gIODisplayUsableLinearBrightnessKey,
++            gIODisplayLinearBrightnessProbeKey,
++        };
++        for (const OSSymbol *lk : linKeys) {
++            if (lk && d->getObject(lk)) {
++                const uint32_t lmax = xifbParamMax(d, lk, XIFB_BL_LMAX);
++                const SInt32 lv = (SInt32)((uint64_t)v * lmax / XIFB_BL_MAX);
++                IODisplay::setParameter(d, lk, lv);
++            }
++        }
+     }
+     OSSafeReleaseNULL(o);
+ }
+ class XeGfxBacklight : public IODisplayParameterHandler {
+     OSDeclareDefaultStructors(XeGfxBacklight)
+     IODisplay *fDisplay = nullptr;
++    bool fIsBacklightDisplay = false;
++    uint64_t fZeroAt = 0;
+ public:
+     IOService *probe(IOService *provider, SInt32 *score) override {
+         return xifbBlOff() ? nullptr : IODisplayParameterHandler::probe(provider, score);
+@@ -1903,7 +2083,9 @@ public:
          static unsigned seen; if (seen++ < 8) XIFBLOG("backlight: offered display %s (%s) on framebuffer %s (%s), handler under %s",
              display ? display->getName() : "?", display ? display->getMetaClass()->getClassName() : "?", dfb ? dfb->getName() : "?",
              dfb ? dfb->getMetaClass()->getClassName() : "?", getProvider() ? getProvider()->getName() : "?");
@@ -396,14 +708,111 @@ index f24cfd2..beddead 100644
          static IODisplay *taken; if (taken == display) return false;
          taken = display;
          const int cur = xifbBlGet();
-@@ -1934,6 +2091,7 @@ public:
+@@ -1929,11 +2111,17 @@ public:
+         display->setProperty(gIODisplayParametersKey, params);
+         params->release();
+         fDisplay = display;
++        fIsBacklightDisplay = (display->metaCast("AppleBacklightDisplay") != nullptr);
++        clock_get_uptime(&gBlReconfigAt);
+         gBlHandlerDisplay = display;
+         XIFBLOG("backlight: brightness %d of %d on %s", cur, XIFB_BL_MAX, display->getName());
          return true;
      }
      bool doIntegerSet(OSDictionary *params, const OSSymbol *name, UInt32 value) override {
 +        if (gMuxParked != 0) return true;
++        uint64_t now = 0; clock_get_uptime(&now);
++        uint64_t nsReconfig = 0;
++        if (gBlReconfigAt && now >= gBlReconfigAt) absolutetime_to_nanoseconds(now - gBlReconfigAt, &nsReconfig);
          uint32_t v; uint32_t logMax = XIFB_BL_MAX;
          if (name == gIODisplayBrightnessKey || name == gIODisplayBrightnessProbeKey) {
              // <auxbl> 0.10.7: at every login/WindowServer start CoreBrightness puts back ITS idea of the level, which here
+@@ -1942,10 +2130,15 @@ public:
+             // brightness-probe of the maximum right behind a "brightness" of the maximum is that same restore.
+             const uint32_t pmax = xifbDisplayParamMax(fDisplay, name, XIFB_BL_MAX);
+             logMax = pmax;
+-            static uint64_t fullAt; uint64_t now; clock_get_uptime(&now); uint64_t ns; absolutetime_to_nanoseconds(now - fullAt, &ns);
++            static uint64_t fullAt; uint64_t ns = 0; if (fullAt && now >= fullAt) absolutetime_to_nanoseconds(now - fullAt, &ns);
+             if (name == gIODisplayBrightnessKey) {
+                 if (value >= pmax) fullAt = now;
+                 if (value == 0) {
++                    fZeroAt = now;
++                    if (fIsBacklightDisplay && gBlReconfigAt && nsReconfig < 2500000000ull) {
++                        static unsigned q0; if (q0++ < 30) XIFBLOG("backlight: brightness = 0 during display reconfig ignored (level stays %d) [%u]", xifbBlGet(), q0);
++                        return true;
++                    }
+                     if (gXifbMain) gXifbMain->setPanelBlank(true);
+                     else xifbAuxSetZero();
+                     XIFBLOG("backlight: brightness = 0: panel blanked");
+@@ -1964,9 +2157,22 @@ public:
+                 return true;
+             }
+             v = (uint32_t)((uint64_t)(value > pmax ? pmax : value) * XIFB_BL_MAX / pmax);
++            uint64_t nsZero = 0;
++            if (fZeroAt && now >= fZeroAt) absolutetime_to_nanoseconds(now - fZeroAt, &nsZero);
++            const int curBl = xifbBlGet();
++            if (fIsBacklightDisplay && v <= 16 && curBl > 32 &&
++                ((fZeroAt && nsZero < 500000000ull) || (gBlReconfigAt && nsReconfig < 2500000000ull))) {
++                xifbBlPublish((uint32_t)curBl);
++                static unsigned q3; if (q3++ < 30) XIFBLOG("backlight: brightness-probe = %u/%u during reconfig/zero-burst ignored (level stays %d) [%u]", (unsigned)value, pmax, curBl, q3);
++                return true;
++            }
+         }
+         else if (name == gIODisplayLinearBrightnessKey || name == gIODisplayUsableLinearBrightnessKey
+                  || name == gIODisplayLinearBrightnessProbeKey) {
++            if (fIsBacklightDisplay) {
++                static unsigned li; if (li++ < 6) XIFBLOG("backlight: %s = %u ignored on AppleBacklightDisplay (level stays %d) [%u]", name->getCStringNoCopy(), (unsigned)value, xifbBlGet(), li);
++                return true;
++            }
+             // 0.9.6 log: the slider arrives as brightness-probe (526, 0, 174, 610 ...) while CoreBrightness keeps writing
+             // linear-brightness = 65536 (1000+ times), which put the panel back at 100% after every move. The linear keys
+             // are accepted and left alone; brightness-probe and brightness (fades, display sleep) drive the PWM.
+@@ -1978,18 +2184,30 @@ public:
+             static UInt32 lastLin = 0xffffffffu; static unsigned l;
+             if (value == lastLin || (lastLin == 0xffffffffu && value >= lmax)) {
+                 lastLin = value;
++                if (gPanelBlank && value > 0 && value < lmax && gXifbMain) {
++                    gXifbMain->setPanelBlank(false);
++                    XIFBLOG("backlight: %s = %u (repeated while blanked) -> panel woken", name->getCStringNoCopy(), (unsigned)value);
++                }
+                 if (l++ < 6 || l % 1000 == 0) XIFBLOG("backlight: %s = %u repeated, unchanged [%u]", name->getCStringNoCopy(), (unsigned)value, l);
+                 return true;
+             }
+             lastLin = value;
+             v = (uint32_t)((uint64_t)(value > lmax ? lmax : value) * XIFB_BL_MAX / lmax);
+             static unsigned k; if (k++ < 80 || k % 200 == 0) XIFBLOG("backlight: %s = %u/%u (changed) -> %u of %d [%u]", name->getCStringNoCopy(), (unsigned)value, lmax, v, XIFB_BL_MAX, k);
++            if (v > 0 && gPanelBlank && gXifbMain) {
++                gXifbMain->setPanelBlank(false);
++                XIFBLOG("backlight: %s = %u -> panel woken", name->getCStringNoCopy(), (unsigned)v);
++            }
+             return xifbBlSet(v);
+         } else {
+             static unsigned m; if (m++ < 40) XIFBLOG("backlight: not ours: %s = %u", name ? name->getCStringNoCopy() : "?", (unsigned)value);
+             return false;
+         }
+         static unsigned n; if (n++ < 40 || n % 200 == 0) XIFBLOG("backlight: %s = %u/%u -> %u of %d [%u]", name->getCStringNoCopy(), (unsigned)value, logMax, v, XIFB_BL_MAX, n);
++        if (v > 0 && gPanelBlank && gXifbMain) {
++            gXifbMain->setPanelBlank(false);
++            XIFBLOG("backlight: %s = %u -> panel woken", name->getCStringNoCopy(), (unsigned)v);
++        }
+         return xifbBlSet(v);
+     }
+     bool doDataSet(const OSSymbol *name, OSData *value) override { return false; }
+diff --git a/shim/include/xg_extdp.h b/shim/include/xg_extdp.h
+index 9c73388..fb8214a 100644
+--- a/shim/include/xg_extdp.h
++++ b/shim/include/xg_extdp.h
+@@ -84,6 +84,11 @@ int xg_i915_extdp_probe(const xg_u8 *vbt, xg_u32 vbt_len, struct xg_extdp_probe_
+ int xg_i915_extdp_map_ggtt(const xg_u64 *phys_pages, xg_u32 npages, xg_u32 *ggtt_out);
+ int xg_i915_extdp_restore_ggtt(const xg_u64 *phys_pages, xg_u32 npages);
+ void xg_i915_extdp_unmap_ggtt(void);
++#define XG_XEFLIP_SLOT_BYTES	0x02800000u	/* 40 MiB per slot (matches XF_SLOT_STRIDE) */
++#define XG_XEFLIP_SLOT_COUNT	8u		/* 4 Pipe A + 4 Pipe C */
++int xg_i915_xeflip_reserve_ggtt(xg_u32 slot_bytes, xg_u32 count, xg_u32 *bases_out);
++void xg_i915_xeflip_restore_ggtt(void);
++void xg_i915_xeflip_free_ggtt(void);
+ void xg_i915_extdp_set_opts(const struct xg_extdp_opts *opt);
+ int xg_i915_extdp_enable(int tc_override, xg_u32 surf_ggtt, xg_u32 capacity, int opt_mode_idx);
+ void xg_i915_extdp_disable(void);
 diff --git a/shim/include/xg_i915.h b/shim/include/xg_i915.h
 index 505bcbe..d358c08 100644
 --- a/shim/include/xg_i915.h
@@ -419,6 +828,76 @@ index 505bcbe..d358c08 100644
  
  #ifdef __cplusplus
  }
+diff --git a/shim/src/xnu/xg_extdp_xnu.cpp b/shim/src/xnu/xg_extdp_xnu.cpp
+index ae2e9db..c90c03e 100644
+--- a/shim/src/xnu/xg_extdp_xnu.cpp
++++ b/shim/src/xnu/xg_extdp_xnu.cpp
+@@ -1273,6 +1273,25 @@ xg_extdp_init(void)
+ 		IOLog("XeGfxExtDP: initialized mode=%s(%d) port_override=%d\n", val, gExtMode, gExtPortOverride);
+ }
+ 
++static void
++ext_reserve_xeflip_slots(void)
++{
++	xg_u32 bases[XG_XEFLIP_SLOT_COUNT] = {};
++	int rc = xg_i915_xeflip_reserve_ggtt(XG_XEFLIP_SLOT_BYTES, XG_XEFLIP_SLOT_COUNT, bases);
++	if (rc == 0) {
++		if (IOPCIDevice *gpu = ext_find_igpu()) {
++			if (OSData *d = OSData::withBytes(bases, sizeof(bases))) {
++				gpu->setProperty("xegfx-xeflip-ggtt-slots", d);
++				d->release();
++			}
++			gpu->release();
++		}
++		IOLog("XeGfx: published %u xeflip GGTT slots on IGPU\n", (unsigned)XG_XEFLIP_SLOT_COUNT);
++	} else {
++		IOLog("XeGfx: xeflip GGTT slot reservation failed rc=%d\n", rc);
++	}
++}
++
+ extern "C" void
+ xg_extdp_fini(void)
+ {
+@@ -1290,6 +1309,11 @@ xg_extdp_fini(void)
+ 	if (gExtLock) {
+ 		IOLockLock(gExtLock);
+ 		xg_i915_extdp_disable();
++		xg_i915_xeflip_free_ggtt();
++		if (IOPCIDevice *gpu = ext_find_igpu()) {
++			gpu->removeProperty("xegfx-xeflip-ggtt-slots");
++			gpu->release();
++		}
+ 		ext_free_scanout_buf();
+ 		if (gExtVbt) {
+ 			IOFree(gExtVbt, gExtVbtLen);
+@@ -1306,6 +1330,11 @@ extern "C" void
+ xg_extdp_on_stage4(void)
+ {
+ 	gExtStage4Done = true;
++	if (gExtLock) {
++		IOLockLock(gExtLock);
++		ext_reserve_xeflip_slots();
++		IOLockUnlock(gExtLock);
++	}
+ 	if (gExtMode == XG_EXTDP_BOOT_OFF)
+ 		return;
+ 	IOLockLock(gExtLock);
+@@ -1362,9 +1391,14 @@ xg_extdp_on_suspend(void)
+ extern "C" void
+ xg_extdp_on_resume(void)
+ {
+-	if (gExtMode < XG_EXTDP_BOOT_ARM || !gExtLock)
++	if (!gExtLock)
+ 		return;
+ 	IOLockLock(gExtLock);
++	xg_i915_xeflip_restore_ggtt();
++	if (gExtMode < XG_EXTDP_BOOT_ARM) {
++		IOLockUnlock(gExtLock);
++		return;
++	}
+ 	if (gExtBuf && gExtGgtt) {
+ 		int grc = xg_i915_extdp_restore_ggtt(gExtPhysPages, XG_EXTDP_SCANOUT_BYTES / 4096u);
+ 		if (grc != 0)
 diff --git a/shim/src/xnu/xg_kext.cpp b/shim/src/xnu/xg_kext.cpp
 index c1c9bdc..f9fbd90 100644
 --- a/shim/src/xnu/xg_kext.cpp
@@ -485,6 +964,190 @@ index c1c9bdc..f9fbd90 100644
  };
  
  /* Linux's struct va_format, the argument of "%pV" */
+diff --git a/xkpi/src/i915/xg_display_extdp.c b/xkpi/src/i915/xg_display_extdp.c
+index d74a367..e9f8b5e 100644
+--- a/xkpi/src/i915/xg_display_extdp.c
++++ b/xkpi/src/i915/xg_display_extdp.c
+@@ -29,6 +29,11 @@ static struct drm_mm_node g_ext_ggtt_node;
+ static u32 g_ext_ggtt_pages;
+ static u32 g_ext_ggtt_base;
+ static u64 g_ext_scratch_pte;
++static struct drm_mm_node g_xeflip_nodes[XG_XEFLIP_SLOT_COUNT];
++static u32 g_xeflip_bases[XG_XEFLIP_SLOT_COUNT];
++static u64 g_xeflip_orig_pte[XG_XEFLIP_SLOT_COUNT];
++static u32 g_xeflip_slot_pages;
++static u32 g_xeflip_count;
+ static struct xg_extdp_td_trace g_ext_td_trace;
+ static struct xg_extdp_opts g_ext_opts = { 0u, -1, -1, -1, 0, 0, 0, 1, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+ 
+@@ -283,6 +288,167 @@ xg_i915_extdp_unmap_ggtt(void)
+ 	pci_dev_put(pdev);
+ }
+ 
++int
++xg_i915_xeflip_reserve_ggtt(xg_u32 slot_bytes, xg_u32 count, xg_u32 *bases_out)
++{
++	struct drm_i915_private *i915;
++	struct pci_dev *pdev = NULL;
++	struct i915_ggtt *ggtt;
++	volatile u8 *mmio;
++	volatile u64 *gtt;
++	u32 pages, k, j;
++	int err = 0;
++
++	if (!bases_out || !slot_bytes || (slot_bytes & 0xfffu) ||
++	    count == 0u || count > XG_XEFLIP_SLOT_COUNT)
++		return -EINVAL;
++	pages = slot_bytes >> 12;
++	if (g_xeflip_count == count && g_xeflip_slot_pages == pages) {
++		memcpy(bases_out, g_xeflip_bases, count * sizeof(xg_u32));
++		return 0;
++	}
++	if (g_xeflip_count)
++		return -EBUSY;
++	i915 = xg_ext_find_i915(&pdev);
++	if (!i915)
++		return -ENODEV;
++	ggtt = to_gt(i915)->ggtt;
++	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
++	if (!ggtt || !ggtt->gsm || !mmio) {
++		pci_dev_put(pdev);
++		return -ENODEV;
++	}
++	for (k = 0; k < count; k++) {
++		mutex_lock(&ggtt->vm.mutex);
++		err = i915_gem_gtt_insert(&ggtt->vm, NULL, &g_xeflip_nodes[k],
++					  (u64)slot_bytes, 0x100000ULL,
++					  I915_COLOR_UNEVICTABLE,
++					  0x08000000ULL, 0xF0000000ULL, PIN_NOEVICT);
++		mutex_unlock(&ggtt->vm.mutex);
++		if (err) {
++			u32 r;
++			printf("xegfx-xeflip: i915_gem_gtt_insert slot %u (%u MiB) failed: %d\n",
++			       k, slot_bytes >> 20, err);
++			mutex_lock(&ggtt->vm.mutex);
++			for (r = 0; r < k; r++) {
++				if (drm_mm_node_allocated(&g_xeflip_nodes[r]))
++					drm_mm_remove_node(&g_xeflip_nodes[r]);
++			}
++			mutex_unlock(&ggtt->vm.mutex);
++			pci_dev_put(pdev);
++			return err;
++		}
++	}
++	gtt = (volatile u64 *)ggtt->gsm;
++	for (k = 0; k < count; k++) {
++		u32 first;
++		g_xeflip_bases[k] = (u32)g_xeflip_nodes[k].start;
++		first = g_xeflip_bases[k] >> 12;
++		g_xeflip_orig_pte[k] = gtt[first];
++		for (j = 0; j < pages; j++)
++			gtt[first + j] = 0ULL;
++		(void)gtt[first + pages - 1u];
++	}
++	*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL) = 1u;
++	(void)*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL);
++	*(volatile u32 *)(mmio + XGD_GUC_TLB_INV) = 1u;
++	g_xeflip_slot_pages = pages;
++	g_xeflip_count = count;
++	memcpy(bases_out, g_xeflip_bases, count * sizeof(xg_u32));
++	printf("xegfx-xeflip: reserved %u x %u MiB GGTT slots: %08x %08x %08x %08x | %08x %08x %08x %08x\n",
++	       count, slot_bytes >> 20,
++	       count > 0 ? g_xeflip_bases[0] : 0u, count > 1 ? g_xeflip_bases[1] : 0u,
++	       count > 2 ? g_xeflip_bases[2] : 0u, count > 3 ? g_xeflip_bases[3] : 0u,
++	       count > 4 ? g_xeflip_bases[4] : 0u, count > 5 ? g_xeflip_bases[5] : 0u,
++	       count > 6 ? g_xeflip_bases[6] : 0u, count > 7 ? g_xeflip_bases[7] : 0u);
++	pci_dev_put(pdev);
++	return 0;
++}
++
++void
++xg_i915_xeflip_restore_ggtt(void)
++{
++	struct drm_i915_private *i915;
++	struct pci_dev *pdev = NULL;
++	struct i915_ggtt *ggtt;
++	volatile u8 *mmio;
++	volatile u64 *gtt;
++	u32 k, j;
++
++	if (!g_xeflip_count || !g_xeflip_slot_pages)
++		return;
++	i915 = xg_ext_find_i915(&pdev);
++	if (!i915)
++		return;
++	ggtt = to_gt(i915)->ggtt;
++	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
++	if (ggtt && ggtt->gsm && mmio) {
++		gtt = (volatile u64 *)ggtt->gsm;
++		for (k = 0; k < g_xeflip_count; k++) {
++			u32 first;
++			if (!drm_mm_node_allocated(&g_xeflip_nodes[k]))
++				continue;
++			first = g_xeflip_bases[k] >> 12;
++			for (j = 0; j < g_xeflip_slot_pages; j++)
++				gtt[first + j] = 0ULL;
++			(void)gtt[first + g_xeflip_slot_pages - 1u];
++		}
++		*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL) = 1u;
++		(void)*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL);
++		*(volatile u32 *)(mmio + XGD_GUC_TLB_INV) = 1u;
++		printf("xegfx-xeflip: restored %u cleared GGTT slots after S3 resume\n", g_xeflip_count);
++	}
++	pci_dev_put(pdev);
++}
++
++void
++xg_i915_xeflip_free_ggtt(void)
++{
++	struct drm_i915_private *i915;
++	struct pci_dev *pdev = NULL;
++	struct i915_ggtt *ggtt;
++	volatile u8 *mmio;
++	u32 k, j;
++
++	if (!g_xeflip_count)
++		return;
++	i915 = xg_ext_find_i915(&pdev);
++	if (!i915)
++		return;
++	ggtt = to_gt(i915)->ggtt;
++	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
++	if (ggtt && ggtt->gsm && g_xeflip_slot_pages) {
++		volatile u64 *gtt = (volatile u64 *)ggtt->gsm;
++		for (k = 0; k < g_xeflip_count; k++) {
++			u32 first;
++			if (!drm_mm_node_allocated(&g_xeflip_nodes[k]))
++				continue;
++			first = g_xeflip_bases[k] >> 12;
++			for (j = 0; j < g_xeflip_slot_pages; j++)
++				gtt[first + j] = g_xeflip_orig_pte[k];
++			(void)gtt[first + g_xeflip_slot_pages - 1u];
++		}
++		if (mmio) {
++			*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL) = 1u;
++			(void)*(volatile u32 *)(mmio + XGD_GFX_FLSH_CNTL);
++			*(volatile u32 *)(mmio + XGD_GUC_TLB_INV) = 1u;
++		}
++	}
++	if (ggtt) {
++		mutex_lock(&ggtt->vm.mutex);
++		for (k = 0; k < g_xeflip_count; k++) {
++			if (drm_mm_node_allocated(&g_xeflip_nodes[k]))
++				drm_mm_remove_node(&g_xeflip_nodes[k]);
++		}
++		mutex_unlock(&ggtt->vm.mutex);
++	}
++	memset(g_xeflip_bases, 0, sizeof(g_xeflip_bases));
++	memset(g_xeflip_orig_pte, 0, sizeof(g_xeflip_orig_pte));
++	g_xeflip_slot_pages = 0u;
++	g_xeflip_count = 0u;
++	pci_dev_put(pdev);
++}
++
+ int
+ xg_i915_extdp_enable(int tc_override, xg_u32 surf_ggtt, xg_u32 capacity, int opt_mode_idx)
+ {
 diff --git a/xkpi/src/i915/xg_display_s3.c b/xkpi/src/i915/xg_display_s3.c
 index e5fdf87..00fd7f7 100644
 --- a/xkpi/src/i915/xg_display_s3.c

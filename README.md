@@ -27,6 +27,15 @@ Path A (GSP native mux) returns `0x56` (`NV_ERR_NOT_SUPPORTED`) from `GET_DISP_M
 - **External Pipe C monitor tearing when switching internal panel to dGPU**: the old coordinator turned off `debug.nvaccel_xeflip` globally, dropping Pipe C (`2560x1440@144 Hz`) from zero-copy GGTT flips to CPU `memcpy` (1.6-11.0 ms per frame). Replaced with `debug.nvaccel_xeflip_panel_park`, which parks only Pipe A and blocks Pipe A from claiming `gXfExtPipe`.
 - **Occasional internal-only dark-blue flash**: `NVRMFB` previously lit eDP backlight ~1.85 s before `flipToMemory #1` and only ignored all-black LUTs (while `XeGfxExtFB` ignores `setGammaTable`). Added `debug.nvrmfb_mux_blank`, `fKva` zeroing on `switchMode`/`reflip`, 0-nit blanking before `PS8371` transitions in `xg_display_s3.c`, and solid/blue-lifted fade LUT filtering in `nvrmSetGamma()` for 6000 ms after reconnect.
 
+## v1.0.1 changes
+
+- **iGPU -> dGPU hotplug `WindowServer` crash (`CoreDisplay::displayConnectChange+56/+60`)**: `NVRMFB` prestarts 2 offline FB slots when `nvrmmux=arm` is set, and `LegionHybrid` waits for WindowServer to open the FB before bringing the dGPU online.
+- **dGPU-boot -> iGPU external monitor black screen with backlight (`0xe00002be`)**: `XeGfxExtFB` handles `kIOHardwareCursorAttribute` and publishes placeholder `NVRMTiming` and a scanout buffer on empty boot to work around macOS 26 `IOFramebuffer::open()` leaving `%r13d` unset when offline.
+- **dGPU RTD3 `D3cold -> D0` phantom internal eDP `0x100`**: `NVRM` sends `dpy_longpulse_off` during `gpuResume()` when `nvrmmux=arm` and `MXDS == 1`, and `NVRMFB` guards wake retries with `!fDpyLost` on disconnected `fb0`.
+- **`LegionMuxMenu` showing unavailable after boot**: `LegionHybrid` refreshes `debug.legionhybrid_mux_state` read-only via `EDP1.MXDS(0)` during `start()` and sysctl reads.
+- **External Pipe C (`2560x1440@144 Hz`) tearing**: `XeGfx` reserves 8 x 40 MiB `PIN_NOEVICT` GGTT `drm_mm_node` slots at Stage 4 (4 Pipe A + 4 Pipe C, published on `IGPU` as `xegfx-xeflip-ggtt-slots`), and `XeGfxAccel` uses them directly instead of scanning GGTT holes. Pipe C also gained `l10r` 10-bit support and same-resolution replug reset.
+- **Internal OLED brightness dropping to `3/1024` or `0` on boot, HiDPI mode switch, and hotplug**: `XeGfxIntelFB` ignores `linear-*` writebacks on `AppleBacklightDisplay` (keeping the plain `AppleDisplay` path unchanged), suppresses spurious `brightness = 0` blanking and low `brightness-probe` bursts during display reconfig windows, and updates linear keys in `xifbBlPublish()`.
+
 ## Measured results (16IAX10, macOS 26.7.3)
 
 - Distinct macOS wallpapers confirmed on RTX 5070 vs Intel iGPU; WindowServer PID `207` stayed running across all switches.
@@ -35,6 +44,7 @@ Path A (GSP native mux) returns `0x56` (`NV_ERR_NOT_SUPPORTED`) from `GET_DISP_M
 - After `to-igpu`: `debug.nvaccel_xeflip_panel_park=0`, internal Pipe A `flips` rose `633 -> 663`, `debug.xeintelfb_brightness` held at `264-266`, `debug.xeintelfb_hw_hz` read `6000` (idle) and `16519-16520` (active).
 - `debug.nvrmfb_mux_blank` held `1` from `t=0` to `t=1.6 s` after `to-dgpu` and released to `0` by `t=2.0 s` (ahead of the 3000 ms safety timer).
 - 2 consecutive `toggle` round trips completed with `RC=0` and 0 new crash reports.
+- `v1.0.1` dGPU boot -> iGPU hotplug -> dGPU hotplug + live MUX toggle: 0 WindowServer crashes. `debug.nvaccel_xeflip=1` with `4+4` `i915-reserved` GGTT slots (`81000000 83800000 86000000 88800000` and `8b000000 8d800000 90000000 92800000`); Pipe C `debug.nvaccel_xeflip_ext_flips=1975`, `debug.xegfx_iop_ok_h1=1975` (`debug.nvaccel_xeflip_copied=0`); `debug.xeintelfb_brightness` held at `549` (`563/1024`, NVRAM `3%02`, `debug.xeintelfb_blank=0`).
 
 ## Safety gating
 
@@ -59,7 +69,6 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for patch application, AuxKC rebu
 
 - Only Path B (ACPI direct `PS8371` + `dpy_longpulse_on/off`) works on `16IAX10`; GSP native mux returns `NV_ERR_NOT_SUPPORTED` (`0x56`).
 - Earlier test runs logged `CoreDisplayXPCService` crashes at `14:15:46`, `14:41:20`, and `15:03:15` (not hit during the latest 2-cycle toggle check).
-- In the latest test run, `NVRM-fb:` lines did not show up in `log show` or `dmesg`; `mux_blank` timing was verified through sysctl polling instead, and the missing log lines were not investigated.
 - Non-interactive `ssh` shells do not include `/usr/local/bin` in `PATH`; call `/usr/local/bin/legion-mux` by full path.
 - Prebuilt kexts are not distributed in this repository or release archive; apply the patches to each upstream tree and build locally.
 - Tested only on Lenovo Legion Pro 5 2025 (`16IAX10`) with Samsung `ATNA60HS01-0` and `PS8371`.
