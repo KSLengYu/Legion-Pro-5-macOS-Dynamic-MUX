@@ -38,7 +38,7 @@
 
 ## 安全门控
 
-不加 boot-arg 时所有补丁默认只读（返回 `EPERM` 或 `NV_ERR_NOT_SUPPORTED`）。启用主动热切需同时添加：
+不加 boot-arg 时所有补丁默认只读（返回 `EPERM` 或 `NV_ERR_NOT_SUPPORTED`）。启用主动热切需同时添加以下 4 个 boot-arg（1 个探测开关 + 3 个 arm 开关）：
 
 ```text
 nvrmmuxprobe=1 nvrmmux=arm xegfxmux=arm legionhybrid=arm
@@ -66,7 +66,11 @@ bash legion-mux-menu/build.sh
 
 ## 上游项目
 
-- NullMoth：https://github.com/nullmoth
-- WTLIntelGfx：watchthelight
-- NVIDIA open-gpu-kernel-modules 620.70.06：https://github.com/NVIDIA/open-gpu-kernel-modules
-- LegionHybrid：https://github.com/KSLengYu
+- NullMoth（`PolyForm-Noncommercial-1.0.0`）：https://github.com/nullmoth/nvidia-macos-driver
+- WTLIntelGfx（`BSD-2-Clause` + `PolyForm-Noncommercial-1.0.0`）：https://github.com/watchthelight-labs/WTLIntelGfx
+- NVIDIA open-gpu-kernel-modules 620.70.06（`MIT` / `GPL-2.0`）：https://github.com/NVIDIA/open-gpu-kernel-modules
+- LegionHybrid（`BSD-2-Clause`）：https://github.com/KSLengYu/LegionHybrid
+
+## 许可协议
+
+`legion-mux/`、`legion-mux-menu/`、`mux-core/` 和 `docs/` 下的原创代码采用 Apache-2.0 协议；`patches/` 下的补丁与配套文件分别遵循上述各上游项目的协议（详见 **LICENSE** 与 **NOTICE**）。

@@ -200,3 +200,28 @@
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+---
+
+PATCHES LICENSE SCOPE
+
+The Apache License, Version 2.0 above applies to the original code in this
+repository (`legion-mux/`, `legion-mux-menu/`, `mux-core/`, and `docs/`),
+Copyright 2026 KSLengYu.
+
+Files under `patches/` are diffs or companion files targeting upstream
+projects and remain under their respective upstream licenses (they are NOT all
+MIT or Apache-2.0):
+
+- `patches/xegfx-mux.patch`
+  (against https://github.com/watchthelight-labs/WTLIntelGfx):
+  BSD-2-Clause + PolyForm-Noncommercial-1.0.0
+- `patches/nullmoth-nvrm-mux.patch` and `patches/extra/nvrm/`
+  (against https://github.com/nullmoth/nvidia-macos-driver):
+  PolyForm-Noncommercial-1.0.0
+- `patches/620-mux-probe.patch`
+  (against https://github.com/NVIDIA/open-gpu-kernel-modules 620.70.06):
+  MIT / GPL-2.0 dual license
+- `patches/legionhybrid-mux.patch`
+  (against https://github.com/KSLengYu/LegionHybrid):
+  BSD-2-Clause

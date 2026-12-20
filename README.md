@@ -38,7 +38,7 @@ Path A (GSP native mux) returns `0x56` (`NV_ERR_NOT_SUPPORTED`) from `GET_DISP_M
 
 ## Safety gating
 
-Without boot-args, the kext changes stay read-only (`EPERM` or `NV_ERR_NOT_SUPPORTED`). Live switching requires all three arm flags:
+Without boot-args, the kext changes stay read-only (`EPERM` or `NV_ERR_NOT_SUPPORTED`). Live switching requires these four boot-args (one probe flag and three arm flags):
 
 ```text
 nvrmmuxprobe=1 nvrmmux=arm xegfxmux=arm legionhybrid=arm
@@ -66,7 +66,11 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for patch application, AuxKC rebu
 
 ## Upstream projects
 
-- NullMoth: https://github.com/nullmoth
-- WTLIntelGfx: watchthelight
-- NVIDIA open-gpu-kernel-modules 620.70.06: https://github.com/NVIDIA/open-gpu-kernel-modules
-- LegionHybrid: https://github.com/KSLengYu
+- NullMoth (`PolyForm-Noncommercial-1.0.0`): https://github.com/nullmoth/nvidia-macos-driver
+- WTLIntelGfx (`BSD-2-Clause` + `PolyForm-Noncommercial-1.0.0`): https://github.com/watchthelight-labs/WTLIntelGfx
+- NVIDIA open-gpu-kernel-modules 620.70.06 (`MIT` / `GPL-2.0`): https://github.com/NVIDIA/open-gpu-kernel-modules
+- LegionHybrid (`BSD-2-Clause`): https://github.com/KSLengYu/LegionHybrid
+
+## License
+
+Original code in `legion-mux/`, `legion-mux-menu/`, `mux-core/`, and `docs/` is licensed under Apache-2.0. Files under `patches/` remain under their respective upstream licenses listed above (see **LICENSE** and **NOTICE**).
