@@ -1,0 +1,17 @@
+Legion-Pro-5-macOS-Dynamic-MUX
+Copyright 2026 KSLengYu
+
+Original code in `legion-mux/`, `legion-mux-menu/`, `mux-core/`, and `docs/`
+is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Files under `patches/` are diffs or companions targeting upstream projects and
+remain under their respective upstream licenses:
+
+- NullMoth (`patches/nullmoth-nvrm-mux.patch`, `patches/extra/nvrm/`):
+  PolyForm-Noncommercial-1.0.0
+- NVIDIA open-gpu-kernel-modules 620.70.06 (`patches/620-mux-probe.patch`):
+  MIT / GPL-2.0 dual license
+- WTLIntelGfx (`patches/xegfx-mux.patch`):
+  upstream repository license
+- LegionHybrid (`patches/legionhybrid-mux.patch`):
+  upstream repository license

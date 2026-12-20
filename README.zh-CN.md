@@ -1,0 +1,72 @@
+[English](README.md) | 中文
+
+# Legion-Pro-5-macOS-Dynamic-MUX
+
+在联想 Legion Pro 5 2025（`16IAX10`，`8086:7D67` + `10de:2D58`，Parade `PS8371` MUX，三星 OLED `ATNA60HS01-0` `4c83:420a`）上实现 macOS **26.7.3**（**25G342**）内屏动态显卡直连热切（`Intel Arrow Lake-HX 核显 <-> NVIDIA RTX 5070 Laptop 独显`），不重启 WindowServer，也不重启系统。
+
+## 仓库内容
+
+- **patches/**：4 份补丁（`xegfx-mux.patch`、`nullmoth-nvrm-mux.patch`、`620-mux-probe.patch`、`legionhybrid-mux.patch`）以及 `patches/extra/nvrm/nvrm_mux_probe.{c,h}`。仓库不包含预编译 kext 或 NVIDIA 闭源固件。
+- **legion-mux/**：C 语言协调工具（`legion-mux`），共用 **mux-core/mux_proto.h** 状态机与 **mux-core/test_mux_fsm.c** 单元测试。
+- **legion-mux-menu/**：macOS 菜单栏工具（`LegionMuxMenu.app`），每 2 s 通过 `sysctlbyname` 刷新状态，点击调用 `sudo -n /usr/local/bin/legion-mux toggle`，默认在系统睡眠前自动切回核显。
+- **docs/INTEGRATION.md**：补丁应用顺序、boot-arg、AuxKC 重建命令、安装卸载与回滚步骤。
+
+## 16IAX10 切换路径
+
+该机型上路径 A（GSP 原生 MUX）调用 `GET_DISP_MUX_STATUS` 和 `RUN_PRE_DISP_MUX_OPERATIONS(0x731161)` 均返回 `0x56`（`NV_ERR_NOT_SUPPORTED`）。实际使用路径 B（ACPI 直切）：
+
+1. `to-dgpu`：打开 `NVRM` user client 唤醒处于 `D3cold`（`rtd3_state=3`）的独显，等待 `debug.legionhybrid_rtd3_state == 0` 且 IORegistry `nvrm-pm != "suspended"`（超时 10000 ms）。
+2. 通过 `debug.nvaccel_xeflip_panel_park=1` 只停用内屏 Pipe A 的零拷贝翻页（保持 `debug.nvaccel_xeflip=1`，核显 Pipe C 外接屏继续零拷贝），park `XeGfxIntelFB`，将 OLED TCON 亮度置 0 nits（`DPCD 0x354`），执行 `debug.xegfx_mux_op=1` 关断 Pipe A。
+3. 通过 ACPI PCH GPIO `0x00160C97` 切换 `PS8371`（`mux lrst 1`、`mux dgpu`、`mux lrst 2`），发送 `dpy_longpulse_on` 并触发 `debug.nvrmfb_hotplug=1`。`NVRMFB` 将 eDP 背光压到 `0%`（`debug.nvrmfb_mux_blank=1`，3000 ms 自动释放看门狗），清零显存，在 6000 ms 重连窗口内拦截纯色及偏蓝淡变 LUT，等 `flipToMemory` 接收 2 帧后再恢复背光。
+4. `to-igpu`：先压黑 `NVRMFB`，发 `dpy_longpulse_off` + `debug.nvrmfb_hotplug=1`（断开时取消看门狗定时器），切回 `PS8371`，执行 `debug.xegfx_mux_op=2`（恢复 `DPCD 0x720..0x727`、`DPCD 0x10a=0x00` 关闭 ASSR、`DPCD 0x107=0x80` 开启 MSA ignore、向 `0x300` 写 9 字节 Intel OUI），unpark `XeGfxIntelFB` 并恢复原亮度，最后清零 `debug.nvaccel_xeflip_panel_park=0`。
+
+## 调试过程中修掉的 4 个问题
+
+- **切回核显后黑屏或不到 1 秒彩噪闪屏**：独显启用了 ASSR（`DPCD 0x10a=0x01`），与 Intel `DP_TP_CTL_A=0x80040300`（标准扰码 `0x00`）错配；同时 `DPCD 0x720..0x727` 被改成 VESA 背光模式、`0x303..0x308` 残留 `"NVIDIA"`、早期快照清掉了 `DPCD 0x107=0x80`。已固化进 `xg_display_s3.c` 和 `intelfb.cpp`。
+- **切独显只有 5% 亮度、切回核显亮度变 0**：`XeGfxBacklight::setDisplay()` 现拒绝接管 `NVRMNVDAFramebuffer`，park 态屏蔽 `doIntegerSet()`，`NVRMFB` 在 VESA DPCD 背光未启用或低于 20% 时默认从 65% 起步。
+- **内屏切独显后，核显外接显示器移动窗口撕裂**：旧版 `legion-mux` 全局写入 `debug.nvaccel_xeflip=0`，导致 Pipe C（`2560x1440@144 Hz`）从零拷贝 GGTT 翻页退回 CPU `memcpy`（单帧 1.6-11.0 ms）。改为 `debug.nvaccel_xeflip_panel_park`，只停用 Pipe A 且阻止 Pipe A 误占 `gXfExtPipe`。
+- **内屏偶发闪一下深蓝色**：`NVRMFB` 此前在首帧 `flipToMemory #1` 前约 1.85 s 就点亮了 eDP 背光，且只拦截全黑 LUT（`XeGfxExtFB` 直接忽略 `setGammaTable`，因此仅内屏出现）。现加入 `debug.nvrmfb_mux_blank`、`switchMode`/`reflip` 清零 `fKva`、`xg_display_s3.c` 切换前 0 nits 黑幕，以及 `nvrmSetGamma()` 6000 ms 内纯色/偏蓝淡变 LUT 拦截。
+
+## 实测数据（16IAX10，macOS 26.7.3）
+
+- 核显与 RTX 5070 状态下确认显示各自独立的 macOS 壁纸；全部切换中 WindowServer PID `207` 未重启。
+- `D3cold`（`rtd3_state=3`）冷唤醒至 `nvrm-pm` 退出 `"suspended"`：两次实测分别为 4950 ms 和 2450 ms，0 次 `EIO`，无幽灵显示器。
+- 内屏切独显期间，核显 Pipe C 外接 `LG ULTRAGEAR`（`2560x1440@144 Hz`）保持不断流：`debug.nvaccel_xeflip=1`、`debug.nvaccel_xeflip_panel_park=1`，`ext_flips` 从 `1269` 增至 `2434`，`xegfx_iop_vbl_hit` 维持在 `138`（0 次 CPU 拷贝回退）。
+- 切回核显后：`debug.nvaccel_xeflip_panel_park=0`，内屏 Pipe A `flips` 从 `633` 增至 `663`，`debug.xeintelfb_brightness` 保持 `264-266`，`debug.xeintelfb_hw_hz` 空闲 `6000`、活跃 `16519-16520`。
+- `debug.nvrmfb_mux_blank` 在 `to-dgpu` 后 `t=0` 至 `t=1.6 s` 保持 `1`，`t=2.0 s` 自动释放为 `0`（早于 3000 ms 看门狗）。
+- 连续 2 轮 `toggle` 往返均为 `RC=0`，0 个新增崩溃报告。
+
+## 安全门控
+
+不加 boot-arg 时所有补丁默认只读（返回 `EPERM` 或 `NV_ERR_NOT_SUPPORTED`）。启用主动热切需同时添加：
+
+```text
+nvrmmuxprobe=1 nvrmmux=arm xegfxmux=arm legionhybrid=arm
+```
+
+运行期始终禁止写入 `MXDM`，避免修改 BIOS 持久化设置。
+
+## 编译用户态工具
+
+```bash
+bash legion-mux/build.sh
+bash legion-mux-menu/build.sh
+```
+
+补丁应用、AuxKC 重建、安装与回滚步骤见 [docs/INTEGRATION.md](docs/INTEGRATION.md)。
+
+## 局限
+
+- `16IAX10` 只有路径 B（ACPI 直切 `PS8371` + `dpy_longpulse_on/off`）可用；GSP 原生 MUX 返回 `NV_ERR_NOT_SUPPORTED`（`0x56`）。
+- 早期测试在 `14:15:46`、`14:41:20`、`15:03:15` 各出现过 1 次 `CoreDisplayXPCService` 崩溃报告，最近 2 轮连续 `toggle` 未复现。
+- 最近一次测试中 `NVRM-fb:` 内核日志未出现在 `log show` 或 `dmesg` 输出里（原因未查），`mux_blank` 释放时序通过 `sysctl` 轮询确认。
+- 非交互 `ssh` 的默认 `PATH` 不含 `/usr/local/bin`，脚本调用需写全路径 `/usr/local/bin/legion-mux`。
+- 仓库与 Release 不附带预编译 kext，需自行打补丁编译。
+- 仅在 Lenovo Legion Pro 5 2025（`16IAX10`）+ 三星 `ATNA60HS01-0` + `PS8371` 上测过。
+
+## 上游项目
+
+- NullMoth：https://github.com/nullmoth
+- WTLIntelGfx：watchthelight
+- NVIDIA open-gpu-kernel-modules 620.70.06：https://github.com/NVIDIA/open-gpu-kernel-modules
+- LegionHybrid：https://github.com/KSLengYu

@@ -1,0 +1,145 @@
+diff --git a/kext/legionhybrid.cpp b/kext/legionhybrid.cpp
+index 5ecb429..d537e63 100644
+--- a/kext/legionhybrid.cpp
++++ b/kext/legionhybrid.cpp
+@@ -60,6 +60,7 @@ static int gRtd3OffCnt  = 0;
+ static int gRtd3OnCnt   = 0;
+ static int gRtd3Rollbacks = 0;
+ static int gRtd3HpdSeq  = 0;
++static int gMuxState    = 0;   // 0 = unknown, 1 = iGPU, 2 = dGPU
+ 
+ static void lhLog(const char *fmt, ...) __printflike(1, 2);
+ static void lhLog(const char *fmt, ...)
+@@ -647,6 +648,16 @@ static uintptr_t lhResolveNvFbFunc(NvFbFuncId id, const char *tag)
+     const uintptr_t *vt = *(const uintptr_t *const *)meta;
+     if (!vt || !vt[0] || !vt[1] || !vt[17]) return 0;
+ 
++    static uintptr_t sCacheVt0 = 0;
++    static uintptr_t sCacheFn[5] = {};
++    static bool sCacheDone[5] = {};
++    const size_t idx = (size_t)id;
++    if (vt[0] != sCacheVt0) {
++        sCacheVt0 = vt[0];
++        for (size_t i = 0; i < 5; i++) { sCacheFn[i] = 0; sCacheDone[i] = false; }
++    }
++    if (idx < 5 && sCacheDone[idx]) return sCacheFn[idx];
++
+     for (const NvFbLayout &ly : kNvFbLayouts) {
+         uintptr_t targetOff = 0;
+         const uint8_t *sig = nullptr;
+@@ -668,20 +679,24 @@ static uintptr_t lhResolveNvFbFunc(NvFbFuncId id, const char *tag)
+             // Relocation-invariant prologue: cmpq $0, gHotplug(%rip) [48 83 3d .. .. .. .. 00]; je +0x38 [74 38]; push %rbp; mov %rsp,%rbp
+             if (b[0] == 0x48 && b[1] == 0x83 && b[2] == 0x3d && b[7] == 0x00 &&
+                 b[8] == 0x74 && b[9] == 0x38 && b[10] == 0x55 && b[11] == 0x48 && b[12] == 0x89 && b[13] == 0xe5) {
++                if (idx < 5) { sCacheFn[idx] = a0; sCacheDone[idx] = true; }
+                 return a0;
+             }
+             continue;
+         }
+         if (sig && sigLen > 0 && memcmp((const void *)a0, sig, sigLen) == 0) {
++            if (idx < 5) { sCacheFn[idx] = a0; sCacheDone[idx] = true; }
+             return a0;
+         }
+     }
+     size_t hits = 0;
+     if (const uintptr_t dyn = lhResolveNvFbFuncDynamic(vt[0], id, &hits)) {
+         lhLog("%s: NVRMFB resolved via dynamic scan (0x%lx)", tag, (unsigned long)dyn);
++        if (idx < 5) { sCacheFn[idx] = dyn; sCacheDone[idx] = true; }
+         return dyn;
+     }
+     lhLog("%s: NVRMFB layout+dynamic scan mismatch (hits=%zu)", tag, hits);
++    if (idx < 5) { sCacheFn[idx] = 0; sCacheDone[idx] = true; }
+     return 0;
+ }
+ 
+@@ -2215,6 +2230,7 @@ static void probeAll()
+     evalLog(kEDP1, "MXDS", a0, 1);
+     evalLog(kEDP1, "MXDM", a0, 1);
+     evalLog(kEDP1, "MXID", a0, 1);
++    evalLog(kEDP1, "LRST", a0, 1);
+     OSSafeReleaseNULL(a0[0]);
+     dsm(kPXSX, kNVOP, 0x100, 0, 0);
+     dsm(kPXSX, kJT, 0x103, 0, 0);
+@@ -2277,7 +2293,7 @@ static bool readOnly(const char *name, IOItemCount na, uint64_t a0)
+ {
+     static const char *const free_[] = { "MXID", "_STA", "_ADR", "\\DSMF", "DSMF", "LDIS", "PSTA", "REJF", "GGOV", "EDGP",
+                                          "\\_SB.PC00.RP01.PXP._STA", "PXP._STA", "_PR0", "_PR3", "_PSC" };
+-    if ((!strcmp(name, "MXDS") || !strcmp(name, "MXDM")) && na == 1 && a0 == 0) return true;
++    if ((!strcmp(name, "MXDS") || !strcmp(name, "MXDM") || !strcmp(name, "LRST")) && na == 1 && a0 == 0) return true;
+     for (const char *f : free_) if (!strcmp(name, f)) return true;
+     return false;
+ }
+@@ -2301,6 +2317,53 @@ static void command(char *cmd)
+     }
+     if (nt == 0) return;
+     if (!strcmp(tok[0], "probe")) { probeAll(); return; }
++    if (!strcmp(tok[0], "mux") && nt >= 2) {
++        auto readMuxVal = [&](const char *m, uint64_t arg, uint64_t *outVal) {
++            OSObject *a[1] = { OSNumber::withNumber(arg, 32) };
++            IOReturn r = evalLog(kEDP1, m, a, 1, outVal);
++            OSSafeReleaseNULL(a[0]);
++            return r;
++        };
++        if (!strcmp(tok[1], "status")) {
++            uint64_t mxds = 0, mxdm = 0, mxid = 0, lrst = 0;
++            readMuxVal("MXDS", 0, &mxds);
++            readMuxVal("MXDM", 0, &mxdm);
++            readMuxVal("MXID", 0, &mxid);
++            readMuxVal("LRST", 0, &lrst);
++            if (mxds == 1 || mxds == 2) gMuxState = (int)mxds;
++            lhLog("mux status: mxds=0x%llx mxdm=0x%llx mxid=0x%llx lrst=0x%llx", mxds, mxdm, mxid, lrst);
++        } else if (!strcmp(tok[1], "igpu")) {
++            if (!gArmed) lhLog("refused: mux igpu changes hardware state; boot with legionhybrid=arm");
++            else {
++                uint64_t rc = 0, rb = 0;
++                readMuxVal("MXDS", 0x01, &rc);
++                readMuxVal("MXDS", 0x00, &rb);
++                if (rb == 1 || rb == 2) gMuxState = (int)rb;
++                lhLog("mux igpu: set=0x%llx readback=0x%llx", rc, rb);
++            }
++        } else if (!strcmp(tok[1], "dgpu")) {
++            if (!gArmed) lhLog("refused: mux dgpu changes hardware state; boot with legionhybrid=arm");
++            else if (!nvidiaPresent()) lhLog("refused: mux dgpu aborted (NVIDIA GPU absent on PCI)");
++            else if (gRtd3State != 0) lhLog("refused: mux dgpu aborted (dGPU in RTD3 D%d)", gRtd3State);
++            else {
++                uint64_t rc = 0, rb = 0;
++                readMuxVal("MXDS", 0x11, &rc);
++                readMuxVal("MXDS", 0x00, &rb);
++                if (rb == 1 || rb == 2) gMuxState = (int)rb;
++                lhLog("mux dgpu: set=0x%llx readback=0x%llx", rc, rb);
++            }
++        } else if (!strcmp(tok[1], "lrst") && nt == 3) {
++            uint64_t v = strtouq(tok[2], nullptr, 0);
++            if (v > 2) lhLog("usage: mux lrst 0|1|2");
++            else if (v != 0 && !gArmed) lhLog("refused: mux lrst %llu changes EC panel reset; boot with legionhybrid=arm", v);
++            else {
++                uint64_t out = 0;
++                readMuxVal("LRST", v, &out);
++                lhLog("mux lrst %llu -> 0x%llx", v, out);
++            }
++        } else lhLog("usage: mux status|igpu|dgpu|lrst 0|1|2");
++        return;
++    }
+     if (!strcmp(tok[0], "ssdt")) { scanFirmwareTables(); return; }
+     if (!strcmp(tok[0], "pxp") && nt == 2) {
+         if (!strcmp(tok[1], "sta")) {
+@@ -2542,6 +2605,7 @@ SYSCTL_INT(_debug, OID_AUTO, legionhybrid_rtd3_off_count, CTLFLAG_RD | CTLFLAG_L
+ SYSCTL_INT(_debug, OID_AUTO, legionhybrid_rtd3_on_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gRtd3OnCnt, 0, "RTD3 D3cold->D0 wake count");
+ SYSCTL_INT(_debug, OID_AUTO, legionhybrid_rtd3_rollbacks, CTLFLAG_RD | CTLFLAG_LOCKED, &gRtd3Rollbacks, 0, "RTD3 DLLA timeout rollbacks");
+ SYSCTL_INT(_debug, OID_AUTO, legionhybrid_hpd_seq, CTLFLAG_RD | CTLFLAG_LOCKED, &gRtd3HpdSeq, 0, "ACPI _E02/_E03 display hotplug event counter");
++SYSCTL_INT(_debug, OID_AUTO, legionhybrid_mux_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gMuxState, 0, "Last read MXDS mux state: 0=unknown 1=iGPU 2=dGPU");
+ 
+ static void lhRegister()
+ {
+@@ -2557,9 +2621,11 @@ static void lhRegister()
+     sysctl_register_oid(&sysctl__debug_legionhybrid_rtd3_rollbacks);
+     sysctl_register_oid(&sysctl__debug_legionhybrid_hpd_seq);
+     sysctl_register_oid(&sysctl__debug_legionhybrid_edgp);
++    sysctl_register_oid(&sysctl__debug_legionhybrid_mux_state);
+ }
+ static void lhUnregister()
+ {
++    sysctl_unregister_oid(&sysctl__debug_legionhybrid_mux_state);
+     sysctl_unregister_oid(&sysctl__debug_legionhybrid_edgp);
+     sysctl_unregister_oid(&sysctl__debug_legionhybrid_hpd_seq);
+     sysctl_unregister_oid(&sysctl__debug_legionhybrid_rtd3_rollbacks);

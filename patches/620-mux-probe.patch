@@ -1,0 +1,468 @@
+--- a/src/nvidia/src/kernel/os/os_stubs.c	2026-12-19 17:16:51
++++ b/src/nvidia/src/kernel/os/os_stubs.c	2026-12-19 17:46:48
+@@ -129,6 +129,7 @@
+     return NV_ERR_NOT_SUPPORTED;
+ }
+ 
++#if !defined(NV_DARWIN)
+ NV_STATUS osCallACPI_MXID(OBJGPU *pGpu, NvU32 ulAcpiId, NvU32 *pInOut)
+ {
+     return NV_ERR_NOT_SUPPORTED;
+@@ -138,6 +139,7 @@
+ {
+     return NV_ERR_NOT_SUPPORTED;
+ }
++#endif
+ 
+ NvBool osCheckCallback(OBJGPU *pGpu)
+ {
+--- a/src/nvidia/arch/nvalloc/unix/src/os.c	2026-12-19 17:16:50
++++ b/src/nvidia/arch/nvalloc/unix/src/os.c	2026-12-19 17:46:48
+@@ -3483,7 +3483,43 @@
+     rmStatus = nv_acpi_mux_method(nv, pInOut, acpiId, "MXDM");
+ 
+     return rmStatus;
++}
++
++#if defined(NV_DARWIN)
++NV_STATUS osCallACPI_MXID
++(
++    OBJGPU *pGpu,
++    NvU32 acpiId,
++    NvU32 *pInOut
++)
++{
++    nv_state_t *nv = NV_GET_NV_STATE(pGpu);
++
++    if (pInOut == NULL)
++    {
++        return NV_ERR_INVALID_POINTER;
++    }
++
++    return nv_acpi_mux_method(nv, pInOut, acpiId, "MXID");
++}
++
++NV_STATUS osCallACPI_LRST
++(
++    OBJGPU *pGpu,
++    NvU32 acpiId,
++    NvU32 *pInOut
++)
++{
++    nv_state_t *nv = NV_GET_NV_STATE(pGpu);
++
++    if (pInOut == NULL)
++    {
++        return NV_ERR_INVALID_POINTER;
++    }
++
++    return nv_acpi_mux_method(nv, pInOut, acpiId, "LRST");
+ }
++#endif
+ 
+ #include "lib/protobuf/prb.h"
+ #include "lib/protobuf/prb_util.h"
+--- a/src/nvidia/src/kernel/platform/acpi_common.c	2026-12-19 17:16:51
++++ b/src/nvidia/src/kernel/platform/acpi_common.c	2026-12-19 17:46:48
+@@ -43,6 +43,10 @@
+ #include "nvrm_registry.h"
+ 
+ #include "gpu/disp/kern_disp.h"
++
++#if defined(NV_DARWIN)
++extern NvU32 nv_xnu_mux_probe_level(void);
++#endif
+ 
+ //
+ // DSM ACPI Routines common routines for Linux
+@@ -1172,7 +1176,21 @@
+             pGpu->acpiMethodData.muxMethodData.acpiIdMuxStateTable[acpiidIndex].mode = state;
+             pGpu->acpiMethodData.muxMethodData.acpiIdMuxStateTable[acpiidIndex].status = status;
+             mode = muxPartId = state = 0;
++        }
++#if defined(NV_DARWIN)
++        if (nv_xnu_mux_probe_level() == 1)
++        {
++            for (acpiidIndex = 0; acpiidIndex < tableLen; acpiidIndex++)
++            {
++                if ((pGpu->acpiMethodData.muxMethodData.acpiIdMuxModeTable[acpiidIndex].status == NV_OK) &&
++                    (pGpu->acpiMethodData.muxMethodData.acpiIdMuxModeTable[acpiidIndex].mode == 4))
++                {
++                    pGpu->bSystemHasMux = NV_TRUE;
++                    break;
++                }
++            }
+         }
++#endif
+     }
+ 
+     // Fill in the Optimus caps Method Data.
+--- a/src/nvidia-modeset/src/nvkms-rm.c	2026-12-19 17:16:50
++++ b/src/nvidia-modeset/src/nvkms-rm.c	2026-12-20 14:09:01
+@@ -24,6 +24,7 @@
+ 
+ 
+ #include "dp/nvdp-connector.h"
++#include "dp/nvdp-connector-event-sink.h"
+ #include "dp/nvdp-timer.h"
+ #include "dp/nvdp-device.h"
+ #include "nvkms-rm.h"
+@@ -5585,6 +5586,13 @@
+  *
+  * \param[in] pDpyEvo    The dpy on which to initialize the mux.
+  */
++#if defined(NV_DARWIN)
++extern NvU32 nv_xnu_mux_probe_level(void);
++extern NvU32 nv_xnu_acpi_edp_id(void);
++static const NVDpyEvoRec *gDarwinMuxDpy = NULL;
++static NVDpyEvoPtr gDarwinInternalDpy = NULL;
++#endif
++
+ static void MuxInit(const NVDpyEvoRec *pDpyEvo)
+ {
+     NV0073_CTRL_CMD_DFP_INIT_MUX_DATA_PARAMS params = { 0 };
+@@ -5607,9 +5615,21 @@
+         /* Map with hard-coded data for systems known to support dynamic mux
+          * switching. This is a poor-man's alternative to the WDDM driver's
+          * CDisplayMgr::NVInitializeACPIToDeviceMaskMap() */
++        NvU32 acpiId = 0x8001a420u;
++        NvU32 mapDisplayId = 0x1000u;
++#if defined(NV_DARWIN)
++        NvU32 probeLevel = nv_xnu_mux_probe_level();
++        if (probeLevel > 0) {
++            NvU32 edpId = nv_xnu_acpi_edp_id();
++            if (edpId != 0) {
++                acpiId = edpId;
++            }
++            mapDisplayId = params.displayId;
++        }
++#endif
+         NV0073_CTRL_SPECIFIC_SET_ACPI_ID_MAPPING_PARAMS acpiMap = {
+             .mapTable = {
+-                {.acpiId = 0x8001a420, .displayId = 0x1000, .dodIndex = 0},
++                {.acpiId = acpiId, .displayId = mapDisplayId, .dodIndex = 0},
+             }
+         };
+         NVEdidRec edid = { };
+@@ -5621,6 +5641,14 @@
+                              NV0073_CTRL_CMD_SPECIFIC_SET_ACPI_ID_MAPPING,
+                              &acpiMap, sizeof(acpiMap));
+ 
++#if defined(NV_DARWIN)
++        if (probeLevel > 0) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "mux-probe: SET_ACPI_ID_MAPPING(acpiId=0x%x, displayId=0x%x, dodIndex=0) -> status 0x%x",
++                         acpiId, mapDisplayId, ret);
++        }
++#endif
++
+         if (ret != NVOS_STATUS_SUCCESS) {
+             nvEvoLogDebug(EVO_LOG_ERROR, "Failed to set ACPI ID map.");
+             return;
+@@ -5645,6 +5673,17 @@
+         params.productId = pParsedEdid->info.product_id;
+ 
+ edid_done:
++#if defined(NV_DARWIN)
++        if (probeLevel > 0) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "mux-probe: ACPI EDID on %s: len=%u valid=%u manfId=0x%04x productId=0x%04x",
++                         pDpyEvo->name,
++                         (unsigned)edid.length,
++                         (unsigned)(pParsedEdid != NULL && pParsedEdid->valid),
++                         (unsigned)params.manfId,
++                         (unsigned)params.productId);
++        }
++#endif
+         nvFree(edid.buffer);
+         nvFree(pParsedEdid);
+ 
+@@ -5659,10 +5698,41 @@
+                          NV0073_CTRL_CMD_DFP_INIT_MUX_DATA,
+                          &params,
+                          sizeof(params));
++
++#if defined(NV_DARWIN)
++    if (nv_xnu_mux_probe_level() > 0) {
++        NV0073_CTRL_CMD_DFP_GET_DISP_MUX_STATUS_PARAMS stParams = { 0 };
++        NvU32 stRet;
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "mux-probe: INIT_MUX_DATA(displayId=0x%x, manfId=0x%04x, productId=0x%04x) -> status 0x%x, tconId=0x%x",
++                     params.displayId,
++                     (unsigned)params.manfId,
++                     (unsigned)params.productId,
++                     ret,
++                     (unsigned)params.tconId);
++        stParams.displayId = params.displayId;
++        stRet = nvRmApiControl(nvEvoGlobal.clientHandle,
++                               pDevEvo->displayCommonHandle,
++                               NV0073_CTRL_CMD_DFP_GET_DISP_MUX_STATUS,
++                               &stParams, sizeof(stParams));
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "mux-probe: GET_DISP_MUX_STATUS(displayId=0x%x) -> status 0x%x, muxStatus=0x%x (state=%u, mode=%u)",
++                     stParams.displayId,
++                     stRet,
++                     stParams.muxStatus,
++                     (unsigned)(stParams.muxStatus & 0x3u),
++                     (unsigned)((stParams.muxStatus >> 2) & 0x7u));
++    }
++#endif
+ 
+     if (ret == NVOS_STATUS_SUCCESS) {
+         pDispEvo->muxDisplays = nvAddDpyIdToDpyIdList(pDpyEvo->id,
+                                                       pDispEvo->muxDisplays);
++#if defined(NV_DARWIN)
++        if (pDpyEvo->internal || gDarwinMuxDpy == NULL) {
++            gDarwinMuxDpy = pDpyEvo;
++        }
++#endif
+     } else {
+         nvEvoLogDebug(EVO_LOG_ERROR, "Failed to initialize mux on %s.",
+                       pDpyEvo->name);
+@@ -5672,11 +5742,20 @@
+ static NVDpyIdList GetValidMuxDpys(NVDispEvoPtr pDispEvo)
+ {
+     NV0073_CTRL_CMD_SYSTEM_QUERY_DISPLAY_IDS_WITH_MUX_PARAMS params = { 0 };
++    NvU32 ret;
+ 
+-    nvRmApiControl(nvEvoGlobal.clientHandle,
+-                   pDispEvo->pDevEvo->displayCommonHandle,
+-                   NV0073_CTRL_CMD_SYSTEM_QUERY_DISPLAY_IDS_WITH_MUX,
+-                   &params, sizeof(params));
++    ret = nvRmApiControl(nvEvoGlobal.clientHandle,
++                         pDispEvo->pDevEvo->displayCommonHandle,
++                         NV0073_CTRL_CMD_SYSTEM_QUERY_DISPLAY_IDS_WITH_MUX,
++                         &params, sizeof(params));
++#if defined(NV_DARWIN)
++    if (nv_xnu_mux_probe_level() > 0) {
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "mux-probe: QUERY_DISPLAY_IDS_WITH_MUX -> status 0x%x, muxDisplayMask 0x%x",
++                     ret, params.muxDisplayMask);
++    }
++#endif
++    (void)ret;
+ 
+     return nvNvU32ToDpyIdList(params.muxDisplayMask);
+ }
+@@ -5690,9 +5769,27 @@
+         NVDpyIdList validMuxDpys = GetValidMuxDpys(pDispEvo);
+         NVDpyEvoPtr pDpyEvo;
+ 
++#if defined(NV_DARWIN)
++        FOR_ALL_EVO_DPYS(pDpyEvo, pDispEvo->validDisplays, pDispEvo) {
++            if (pDpyEvo->internal && gDarwinInternalDpy == NULL) {
++                gDarwinInternalDpy = pDpyEvo;
++            }
++        }
++#endif
+         FOR_ALL_EVO_DPYS(pDpyEvo, validMuxDpys, pDispEvo) {
+             MuxInit(pDpyEvo);
+         }
++#if defined(NV_DARWIN)
++        if (nvDpyIdListIsEmpty(validMuxDpys) &&
++            nv_xnu_mux_probe_level() > 0 &&
++            gDarwinInternalDpy != NULL &&
++            gDarwinMuxDpy == NULL) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                         "mux-probe: QUERY_DISPLAY_IDS_WITH_MUX empty, trying MuxInit directly on internal dpy 0x%x",
++                         nvDpyEvoGetConnectorId(gDarwinInternalDpy));
++            MuxInit(gDarwinInternalDpy);
++        }
++#endif
+     }
+ }
+ 
+@@ -5875,7 +5972,94 @@
+     }
+ 
+     return MUX_STATE_UNKNOWN;
++}
++
++#if defined(NV_DARWIN)
++NvBool nvkms_xnu_mux_op(NvU32 op, NvU32 targetState, NvU32 *outVal);
++
++NvBool nvkms_xnu_mux_op(NvU32 op, NvU32 targetState, NvU32 *outVal)
++{
++    if (outVal != NULL) {
++        *outVal = 0;
++    }
++    if (op == 0u) {
++        if (gDarwinMuxDpy == NULL) {
++            if (outVal != NULL) {
++                *outVal = (NvU32)MUX_STATE_UNKNOWN;
++            }
++            return NV_FALSE;
++        }
++        NvMuxState st = nvRmMuxState(gDarwinMuxDpy);
++        if (outVal != NULL) {
++            *outVal = (NvU32)st;
++        }
++        return st != MUX_STATE_UNKNOWN;
++    }
++    if (op == 4u) {
++        const NVDpyEvoRec *dpy = gDarwinInternalDpy ? gDarwinInternalDpy : gDarwinMuxDpy;
++        if (dpy == NULL || !nvConnectorUsesDPLib(dpy->pConnectorEvo)) {
++            return NV_FALSE;
++        }
++        nvDPNotifyShortPulse(dpy->pConnectorEvo->pDpLibConnector);
++        nvDPFireExpiredTimers(dpy->pDispEvo->pDevEvo);
++        return NV_TRUE;
++    }
++    if (op == 6u) {
++        NVDpyEvoPtr dpy = gDarwinInternalDpy ? gDarwinInternalDpy : (NVDpyEvoPtr)gDarwinMuxDpy;
++        if (dpy == NULL || !nvConnectorUsesDPLib(dpy->pConnectorEvo)) {
++            return NV_FALSE;
++        }
++        NVDpyIdList rmConn = nvRmGetConnectedDpys(dpy->pDispEvo, dpy->pDispEvo->connectorIds);
++        NvBool beforeLib = nvDPLibDpyIsConnected(dpy);
++        nvRmGetConnectorORInfo(dpy->pConnectorEvo, FALSE);
++        nvDPNotifyLongPulse(dpy->pConnectorEvo, TRUE);
++        nvDPFireExpiredTimers(dpy->pDispEvo->pDevEvo);
++        dpy->hotplugged = TRUE;
++        NvBool afterLib = nvDPLibDpyIsConnected(dpy);
++        nvEvoLogDisp(dpy->pDispEvo, EVO_LOG_INFO,
++                     "mux-armed: LONG_PULSE_ON(dpy=0x%x) rmConn=%u dplib=%u->%u",
++                     nvDpyEvoGetConnectorId(dpy),
++                     (unsigned)nvDpyIdIsInDpyIdList(dpy->id, rmConn),
++                     (unsigned)beforeLib, (unsigned)afterLib);
++        return NV_TRUE;
++    }
++    if (op == 7u) {
++        NVDpyEvoPtr dpy = gDarwinInternalDpy ? gDarwinInternalDpy : (NVDpyEvoPtr)gDarwinMuxDpy;
++        if (dpy == NULL || !nvConnectorUsesDPLib(dpy->pConnectorEvo)) {
++            return NV_FALSE;
++        }
++        nvDPNotifyLongPulse(dpy->pConnectorEvo, FALSE);
++        nvDPFireExpiredTimers(dpy->pDispEvo->pDevEvo);
++        NvBool afterLib = nvDPLibDpyIsConnected(dpy);
++        nvEvoLogDisp(dpy->pDispEvo, EVO_LOG_INFO,
++                     "mux-armed: LONG_PULSE_OFF(dpy=0x%x) dplib=%u",
++                     nvDpyEvoGetConnectorId(dpy), (unsigned)afterLib);
++        return NV_TRUE;
++    }
++    if (gDarwinMuxDpy == NULL) {
++        return NV_FALSE;
++    }
++    if (op == 1u) {
++        return nvRmMuxPre(gDarwinMuxDpy, (NvMuxState)targetState);
++    }
++    if (op == 2u) {
++        return nvRmMuxSwitch(gDarwinMuxDpy, (NvMuxState)targetState);
++    }
++    if (op == 3u) {
++        return nvRmMuxPost(gDarwinMuxDpy, (NvMuxState)targetState);
++    }
++    if (op == 5u) {
++        NvBool okPre = nvRmMuxPre(gDarwinMuxDpy, (NvMuxState)targetState);
++        NvBool okSw  = okPre ? nvRmMuxSwitch(gDarwinMuxDpy, (NvMuxState)targetState) : NV_FALSE;
++        NvBool okPost = okSw ? nvRmMuxPost(gDarwinMuxDpy, (NvMuxState)targetState) : NV_FALSE;
++        nvEvoLogDisp(gDarwinMuxDpy->pDispEvo, EVO_LOG_INFO,
++                     "mux-armed: GSP_FULL_SWITCH(target=%u) pre=%u switch=%u post=%u",
++                     targetState, (unsigned)okPre, (unsigned)okSw, (unsigned)okPost);
++        return okPre && okSw && okPost;
++    }
++    return NV_FALSE;
+ }
++#endif
+ 
+ void nvRmRegisterBacklight(NVDispEvoRec *pDispEvo)
+ {
+@@ -5884,12 +6068,24 @@
+     NvU32 displayMask, displayId;
+     NvU32 brightness;
+ 
++    NV_STATUS internalStatus;
++
+     nvAssert(pDispEvo->backlightDevice == NULL);
+ 
+-    if (nvRmApiControl(nvEvoGlobal.clientHandle,
+-                       pDevEvo->displayCommonHandle,
+-                       NV0073_CTRL_CMD_SYSTEM_GET_INTERNAL_DISPLAYS,
+-                       &dispParams, sizeof(dispParams)) != NV_OK) {
++    /*
++     * A laptop whose panel hangs off this GPU gets no brightness control when no backlight is registered here, and
++     * nothing recorded why: the internal display mask and the brightness query are both answered by the GPU
++     * firmware. One line per step so a kernel log says which answer stopped the registration.
++     */
++    internalStatus = nvRmApiControl(nvEvoGlobal.clientHandle,
++                                    pDevEvo->displayCommonHandle,
++                                    NV0073_CTRL_CMD_SYSTEM_GET_INTERNAL_DISPLAYS,
++                                    &dispParams, sizeof(dispParams));
++    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                 "backlight: internal displays status 0x%x, mask 0x%x, available mask 0x%x",
++                 internalStatus, dispParams.internalDisplaysMask,
++                 dispParams.availableInternalDisplaysMask);
++    if (internalStatus != NV_OK) {
+         return;
+     }
+ 
+@@ -5910,6 +6106,10 @@
+                                 NV0073_CTRL_CMD_SPECIFIC_GET_BACKLIGHT_BRIGHTNESS,
+                                 &params, sizeof(params));
+ 
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "backlight: display 0x%x brightness query status 0x%x, level %u",
++                     displayId, status, params.brightness);
++
+         if (status == NV_OK)
+         {
+             brightness = params.brightness;
+@@ -5920,6 +6120,8 @@
+     if (displayMask == 0)
+     {
+         /* No internal display has backlight */
++        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
++                     "backlight: no internal display answered the brightness query, none registered");
+         return;
+     }
+ 
+--- a/src/nvidia-modeset/src/nvkms-dpy.c	2026-12-19 17:16:50
++++ b/src/nvidia-modeset/src/nvkms-dpy.c	2026-12-20 14:13:45
+@@ -335,7 +335,8 @@
+ 
+     /* At this point, we do not have native DisplayID available. */
+ 
+-    if ((metadataOverride == NVKMS_OVERRIDE_EDID) || ReadEdidFromDP(pDpyEvo, pEdid)) {
++    if ((metadataOverride == NVKMS_OVERRIDE_EDID) ||
++        (readMode != NVKMS_EDID_READ_MODE_ACPI && ReadEdidFromDP(pDpyEvo, pEdid))) {
+         /* XXX [VSM] Write, clear and re-read the EDID to/from RM here to make
+          * sure RM and X agree on the final EDID bits.  Once RM no longer
+          * parses the EDID, we can avoid doing this for DP devices.
+@@ -748,6 +749,37 @@
+     readSuccess = nvDpyReadAndParseEdidEvo(pDpyEvo, pRequest,
+                                            NVKMS_EDID_READ_MODE_DEFAULT,
+                                            &edid, &pParsedEdid, &infoString);
++#if defined(NV_DARWIN)
++    if (pDpyEvo->internal) {
++        NvBool isSynthNvd = (edid.buffer != NULL && edid.length >= 12 &&
++                             edid.buffer[8] == 0x3au && edid.buffer[9] == 0xc4u &&
++                             edid.buffer[10] == 0x00u && edid.buffer[11] == 0x00u);
++        if (!readSuccess || edid.length == 0 || isSynthNvd) {
++            NVEdidRec acpiEdid = { NULL, 0, FALSE };
++            NVParsedEdidEvoPtr pAcpiParsed = NULL;
++            NVEvoInfoStringRec acpiInfo;
++            nvInitInfoString(&acpiInfo, NULL, 0);
++            if (nvDpyReadAndParseEdidEvo(pDpyEvo, pRequest,
++                                         NVKMS_EDID_READ_MODE_ACPI,
++                                         &acpiEdid, &pAcpiParsed, &acpiInfo) &&
++                acpiEdid.length >= 128 && pAcpiParsed != NULL && pAcpiParsed->valid) {
++                nvEvoLogDisp(pDpyEvo->pDispEvo, EVO_LOG_INFO,
++                             "mux-armed: internal %s EDID fallback -> ACPI _DDC (%u B, manf=0x%04x prod=0x%04x)",
++                             pDpyEvo->name, (unsigned)acpiEdid.length,
++                             (unsigned)pAcpiParsed->info.manuf_id,
++                             (unsigned)pAcpiParsed->info.product_id);
++                nvFree(edid.buffer);
++                nvFree(pParsedEdid);
++                edid = acpiEdid;
++                pParsedEdid = pAcpiParsed;
++                readSuccess = TRUE;
++            } else {
++                nvFree(acpiEdid.buffer);
++                nvFree(pAcpiParsed);
++            }
++        }
++    }
++#endif
+ 
+     if (pParams != NULL) {
+         pParams->reply.edid.valid = readSuccess;

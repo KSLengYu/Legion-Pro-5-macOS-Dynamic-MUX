@@ -1,0 +1,865 @@
+diff --git a/kexts/XeGfxAccel/accel/xeflip_glue.inc b/kexts/XeGfxAccel/accel/xeflip_glue.inc
+index 2dbb103..e79d7f2 100644
+--- a/kexts/XeGfxAccel/accel/xeflip_glue.inc
++++ b/kexts/XeGfxAccel/accel/xeflip_glue.inc
+@@ -13,6 +13,7 @@
+ 
+ static const int kXfScaleBufs = 3;
+ static int gXeFlip = 0, gXeFlipScaler = 0, gXeFlipScaleFlush = 0, gXeFlipThreads = 16, gXeFlipAsyncFlip = 1, gXeFlipAsyncWorker = 1, gXeFlipPipeline = 1, gXeFlipIdleMs = 1000, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfScaleUs = 0, gXfLogs = 0;
++static volatile int gXeFlipPanelPark = 0;
+ static volatile int gXfShuttingDown = 0;
+ static int gXfShutdownCount = 0;
+ static volatile int gXfRestoreOnWake = 0;
+@@ -190,6 +191,43 @@ static int nvxeflip_sysctl SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_debug, OID_AUTO, nvaccel_xeflip, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+             nvxeflip_sysctl, "I", "1 = the Intel panel scans WindowServer's composited surface directly (no copy; "
+             "places the slots first); 0 = copy every frame (default)");
++static int nvxeflip_panel_park_sysctl SYSCTL_HANDLER_ARGS
++{
++    int v = __atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE);
++    int err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || req->newptr == 0) return err;
++    if (v) {
++        __atomic_store_n(&gXeFlipPanelPark, 1, __ATOMIC_RELEASE);
++        nvXeFlipAsyncDrain();
++        if (gXfIdleCall) thread_call_cancel(gXfIdleCall);
++        if (IOLock *l = gXfLock) {
++            IOLockLock(l);
++            if (gXf.bar && gXf.boot && gXf.front != gXf.boot) {
++                if (xfHomeWithCopy(NVAccel::gAccel))
++                    OSAddAtomic64(1, &gCntXfHomes);
++            }
++            for (int i = 0; i < XF_SLOTS; i++) xfRelease(i);
++            gXf.boot = 0;
++            gXf.front = 0;
++            gXf.wm_saved = 0;
++            gXf.scaler_on = 0;
++            IOLockUnlock(l);
++        }
++    } else {
++        if (IOLock *l = gXfLock) {
++            IOLockLock(l);
++            gXf.boot = 0;
++            gXf.front = 0;
++            gXf.wm_saved = 0;
++            gXf.scaler_on = 0;
++            IOLockUnlock(l);
++        }
++        __atomic_store_n(&gXeFlipPanelPark, 0, __ATOMIC_RELEASE);
++    }
++    return 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, nvaccel_xeflip_panel_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
++            nvxeflip_panel_park_sysctl, "I", "1 = park/home internal Pipe A xeflip only while keeping external Pipe C zero-copy active; 0 = active");
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_scaler, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipScaler, 0,
+            "1 = enable Display 14 hardware plane scaler for non-native HiDPI surfaces; 0 = CPU scaled copy fallback");
+ SYSCTL_STRING(_debug, OID_AUTO, nvaccel_xeflip_ggtt, CTLFLAG_RD | CTLFLAG_LOCKED, gXfGgtt, sizeof gXfGgtt,
+@@ -222,7 +260,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_shutdowns, CTLFLAG_RD | CTLFLAG_LOCK
+ 
+ static void nvXeFlipSysctls(void)
+ {
+-    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip);          sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scaler);   sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_idle_ms);
++    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip);          sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_panel_park); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scaler);   sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_idle_ms);
+     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_last_why); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_map_us);
+     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_flip_us);  sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scale_us); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scale_flush); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_threads); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_async_flip); sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_flips);
+     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_maps);     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_homes);
+@@ -376,7 +414,7 @@ fail:
+ // true: the frame is on the panel (or kept back); false: copy it as before
+ static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVDisplayPipe *pipe)
+ {
+-    if (!gXeFlip || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || head != 4 || !s || !a) return false;
++    if (!gXeFlip || __atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE) || __atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE) || head != 4 || !s || !a) return false;
+     if (!gXeMmio && a->fPCI) gXeMmio = a->fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+     if (!gXeMmio || gXeMmio->getLength() < 0x1000000) return xfNo(-8);
+     const unsigned fmt = s->getPixelFormat();
+@@ -392,6 +430,7 @@ static bool nvXeFlipRunSync(NVAccel *a, IOService *fb, unsigned head, IOSurface
+     xf_u32 pw = 0, ph = 0, ppitch = 0;
+     const int p = xf_pipe_native(bar, &pw, &ph, &ppitch);
+     if (p < 0) return xfNo(p);
++    if (gXfExt.placed && p == gXfExtPipe) return xfNo(XF_NO_PIPE);
+     if (gXf.boot && gXf.boot_stride) ppitch = (gXf.boot_stride & 0x7ffu) * 64u;
+     const bool scaled = (W != pw || H != ph || P != ppitch);
+     const bool hwScaleOk = scaled && gXeFlipScaler && (xf_pipe_find(bar, (xf_u32)W, (xf_u32)H, (xf_u32)P, 1) >= 0);
+@@ -689,6 +728,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, NVD
+ {
+     if (__atomic_load_n(&gXfShuttingDown, __ATOMIC_ACQUIRE)) return false;
+     if (head == 1) return nvXeFlipExtRunSync(a, fb, s);
++    if (head == 4 && __atomic_load_n(&gXeFlipPanelPark, __ATOMIC_ACQUIRE)) return false;
+     if (!gXeFlip || !gXeFlipAsyncWorker || head != 4 || !s || !a || !fb || !pipe ||
+         (s->getPixelFormat() != 0x42475241u && s->getPixelFormat() != 0x6c313072u) || !gXf.boot || gXf.front == gXf.boot)
+         return nvXeFlipRunSync(a, fb, head, s, pipe);
+diff --git a/kexts/XeGfxIntelFB/intelfb.cpp b/kexts/XeGfxIntelFB/intelfb.cpp
+index f24cfd2..beddead 100644
+--- a/kexts/XeGfxIntelFB/intelfb.cpp
++++ b/kexts/XeGfxIntelFB/intelfb.cpp
+@@ -527,6 +527,18 @@ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_hw_hz, CTLTYPE_INT | CTLFLAG_RD | CTLFLA
+             0, 0, xifb_hw_hz_sysctl, "I", "live measured Pipe A frame counter rate * 100 (e.g. 16500 = 165.00 Hz)");
+ SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_cur_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+             0, 0, xifb_cur_info_sysctl, "A", "hardware cursor diagnostics (slots, ok, declined, max size)");
++static int xifb_mux_park_sysctl SYSCTL_HANDLER_ARGS;
++static int gMuxParked = 0;
++static bool xifbMuxArmed(void) {
++    static int armed = -1;
++    if (armed < 0) {
++        char v[16] = {};
++        armed = (PE_parse_boot_argn("xegfxmux", v, sizeof(v)) && strcmp(v, "arm") == 0) ? 1 : 0;
++    }
++    return armed == 1;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xeintelfb_mux_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
++            xifb_mux_park_sysctl, "I", "0=online, 1=park+offline(fireConnect), 2=park-only fallback (requires xegfxmux=arm)");
+ 
+ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
+@@ -537,6 +549,9 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+     IONotifier *fPmNote = nullptr;
+     thread_call_t fWakeCall = nullptr;
+     volatile bool fInSystemSleep = false;
++    volatile bool fMuxParked = false;
++    volatile bool fMuxOffline = false;
++    int fMuxSavedBl = -1;
+     int fWakeBlLevel = -1;
+     IODisplayModeID fBootMode = 0, fCurMode = 0;
+     IOIndex fBootDepth = 0, fCurDepth = 0;
+@@ -779,7 +794,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
+         fCurDdb = true;
+     }
+     void curRegs(SInt32 x, SInt32 y, bool on) {
+-        if (fPanelBlank || fInSystemSleep) on = false;
++        if (fPanelBlank || fInSystemSleep || fMuxParked) on = false;
+         if (fHiDpiOn && fCurW && fCurH && (fCurW != fNativeW || fCurH != fNativeH)) {
+             const int64_t xn = (int64_t)x * (int64_t)fNativeW;
+             const int64_t yn = (int64_t)y * (int64_t)fNativeH;
+@@ -974,8 +989,57 @@ public:
+                 tag, vid, cmd, rd(0x46000), rd(0x45404), rd(0x70008), rd(0x6000c),
+                 rd(XIFB_P1_CTL), rd(XIFB_P1_SURF), rd(0x70000), rd(0xc7200));
+     }
++    void setMuxParkMode(int mode) {
++        const bool wantParked = (mode != 0);
++        const bool wantOffline = (mode == 1);
++        const bool offlineChanged = (wantOffline != fMuxOffline);
++        if (wantParked && !fMuxParked) {
++            const int curBl = xifbBlGet();
++            if (curBl > 0) fMuxSavedBl = curBl;
++            fMuxParked = true;
++            if (fCurLock && fR) {
++                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
++                wr(XIFB_CUR_CTL, 0);
++                wr(XIFB_CUR_BASE, curBase());
++                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
++            }
++        } else if (!wantParked && fMuxParked) {
++            if (fR && pciMmioAccessible()) {
++                fVblCount = rd(0x70040);
++                fVblLastAbs = mach_absolute_time();
++                fLastSurf = rd(XIFB_P1_SURF);
++                fLastActivityAbs = fVblLastAbs;
++                fHwVtot = fBootVtot;
++                fMsaaIgnoreReady = false;
++                if (fCurReady && fCurDdb &&
++                    (rd(XIFB_CUR_BUF) != 0x07ff07e0u || !(rd(XIFB_CUR_WM0) & 0x80000000u))) {
++                    fCurDdb = false;
++                    curDdb();
++                }
++            }
++            fMuxParked = false;
++            if (fCurReady && fCurDdb && fCurLock && !fPanelBlank && fR && pciMmioAccessible()) {
++                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
++                curCommitLocked();
++                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
++            }
++            if (gAuxMode == 1 && fR && pciMmioAccessible()) {
++                uint8_t oui[9] = { 0x00, 0xaa, 0x01, 0, 0, 0, 0, 0, 0 };
++                (void)xifbDpcd(true, 0x300, oui, 9);
++                IOSleep(10);
++                xifbEnableMsaaIgnoreOnce();
++            }
++            const int sv = (fMuxSavedBl > 0) ? fMuxSavedBl : xifbBlGet();
++            if (sv > 0 && !fPanelBlank) (void)xifbBlSetRaw((uint32_t)sv);
++        }
++        fMuxOffline = wantOffline;
++        gMuxParked = mode;
++        if (offlineChanged) scheduleConnectInterrupt();
++        XIFBLOG("mux-park: mode=%d (parked=%d offline=%d fireConnect=%d)",
++                mode, fMuxParked ? 1 : 0, fMuxOffline ? 1 : 0, offlineChanged ? 1 : 0);
++    }
+     void setPanelBlank(bool blank) {
+-        if (!fR) return;
++        if (!fR || fMuxParked) return;
+         if (fAllowSleep && !pciMmioAccessible()) {
+             XIFBLOG("setPanelBlank(%d) skipped: PCI MMIO unavailable", (int)blank);
+             fPanelBlank = blank; gPanelBlank = blank ? 1 : 0;
+@@ -1147,7 +1211,7 @@ public:
+             else if (PE_parse_boot_argn("xeintelfb10bit", &val10, sizeof val10)) g10Bit = val10 ? 1 : 0;
+             if (PE_parse_boot_argn("-xeintelfbnovrr", &novrr, sizeof novrr)) { gVrrModes = 0; gProMotion = 0; }
+         }
+-        { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); sysctl_register_oid(&sysctl__debug_xeintelfb_promotion); sysctl_register_oid(&sysctl__debug_xeintelfb_rr_hw); sysctl_register_oid(&sysctl__debug_xeintelfb_vrr_modes); sysctl_register_oid(&sysctl__debug_xeintelfb_hw_hz); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_info); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_sync); } }
++        { static bool curReg; if (!curReg) { curReg = true; sysctl_register_oid(&sysctl__debug_xeintelfb_cursor_scale); sysctl_register_oid(&sysctl__debug_xeintelfb_blank); sysctl_register_oid(&sysctl__debug_xeintelfb_mux_park); sysctl_register_oid(&sysctl__debug_xeintelfb_10bit); sysctl_register_oid(&sysctl__debug_xeintelfb_promotion); sysctl_register_oid(&sysctl__debug_xeintelfb_rr_hw); sysctl_register_oid(&sysctl__debug_xeintelfb_vrr_modes); sysctl_register_oid(&sysctl__debug_xeintelfb_hw_hz); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_info); sysctl_register_oid(&sysctl__debug_xeintelfb_cur_sync); } }
+         if (fCurWanted) curArm();   // <lab> Legion: langsung siap; Zenbook: menunggu framebuffer dipindah
+         if (fR && !xifbBlOff()) {   // <backlight>
+             gBlRegs = fR;
+@@ -1263,12 +1327,22 @@ public:
+             thread_call_free(fWakeCall);
+             fWakeCall = nullptr;
+         }
++        if (fConnectCall) {
++            thread_call_cancel(fConnectCall);
++            thread_call_free(fConnectCall);
++            fConnectCall = nullptr;
++        }
+         IONDRVFramebuffer::stop(provider);
+     }
+     static void wakeRestoreThunk(thread_call_param_t me, thread_call_param_t) {
+         ((XeGfxIntelFramebuffer *)me)->wakeRestoreWork();
+     }
+     void wakeRestoreWork() {
++        if (fMuxParked) {
++            fInSystemSleep = false;
++            XIFBLOG("s3-wake: skipped (mux parked)");
++            return;
++        }
+         int lvl = -1;
+         if (pciMmioAccessible() && (rd(0x70008) & 0x80000000u)) {
+             if (fCurReady && fCurDdb &&
+@@ -1283,9 +1357,11 @@ public:
+                 IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+             }
+             if (gAuxMode == 1) {
+-                uint8_t oui[3] = { 0x00, 0xaa, 0x01 };
+-                (void)xifbDpcd(true, 0x300, oui, 3);
++                uint8_t oui[9] = { 0x00, 0xaa, 0x01, 0, 0, 0, 0, 0, 0 };
++                (void)xifbDpcd(true, 0x300, oui, 9);
+                 IOSleep(30);
++                fMsaaIgnoreReady = false;
++                xifbEnableMsaaIgnoreOnce();
+                 lvl = fWakeBlLevel >= 0 ? fWakeBlLevel : (gAuxLevel >= 0 ? gAuxLevel : 512);
+                 (void)xifbBlSetRaw((uint32_t)lvl);
+             }
+@@ -1343,6 +1419,35 @@ public:
+     volatile bool fVblEnabled = false, fVblStop = false; thread_call_t fVblCall = nullptr;
+     uint32_t fVblCount = 0; uint64_t fVblLastAbs = 0, fVblPeriodAbs = 0, fVblPollAbs = 0, fVblEarlyAbs = 0;
+     uint64_t fVblFired = 0, fVblSynthetic = 0; int fVblToken = 0;
++    IOFBInterruptProc fConnectProc = nullptr;
++    OSObject *fConnectTarget = nullptr;
++    void *fConnectRef = nullptr;
++    volatile bool fConnectEnabled = false;
++    thread_call_t fConnectCall = nullptr;
++    int fConnectToken = 0;
++    static void connectThunk(thread_call_param_t me, thread_call_param_t) {
++        ((XeGfxIntelFramebuffer *)me)->fireConnectWork();
++    }
++    void fireConnectWork() {
++        IOFBInterruptProc p = fConnectProc;
++        OSObject *t = fConnectTarget;
++        void *r = fConnectRef;
++        const bool en = fConnectEnabled;
++        if (p && en) {
++            XIFBLOG("mux-connect: firing kIOFBConnectInterruptType (offline=%d)", fMuxOffline ? 1 : 0);
++            p(t, r);
++        } else {
++            XIFBLOG("mux-connect: skipped (proc=%d enabled=%d offline=%d)", p ? 1 : 0, en ? 1 : 0, fMuxOffline ? 1 : 0);
++        }
++    }
++    void scheduleConnectInterrupt() {
++        if (!fConnectCall) fConnectCall = thread_call_allocate(connectThunk, this);
++        if (fConnectCall) {
++            uint64_t dl = 0;
++            clock_interval_to_deadline(10, kMillisecondScale, &dl);
++            thread_call_enter_delayed(fConnectCall, dl);
++        }
++    }
+     static void vblThunk(thread_call_param_t me, thread_call_param_t) { ((XeGfxIntelFramebuffer *)me)->vblTick(); }
+     void xifbSetVblPeriod(uint32_t hz16) {
+         if (!hz16) return;
+@@ -1421,7 +1526,7 @@ public:
+     }
+     void vblTick() {
+         if (fVblStop) return;
+-        if (fInSystemSleep) {
++        if (fInSystemSleep || fMuxParked) {
+             uint64_t dl = 0;
+             clock_interval_to_deadline(50, kMillisecondScale, &dl);
+             thread_call_enter_delayed(fVblCall, dl);
+@@ -1478,6 +1583,15 @@ public:
+     }
+ public:
+     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
++        if (type == kIOFBConnectInterruptType && xifbMuxArmed()) {
++            fConnectProc = proc;
++            fConnectTarget = target;
++            fConnectRef = ref;
++            fConnectEnabled = true;
++            if (iref) *iref = &fConnectToken;
++            XIFBLOG("mux-connect: registered kIOFBConnectInterruptType handler");
++            return kIOReturnSuccess;
++        }
+         int off = 0;
+         if (type != kIOFBVBLInterruptType || !fR || !fHz16 || PE_parse_boot_argn("-xeintelfbnovbl", &off, sizeof off))
+             return IONDRVFramebuffer::registerForInterruptType(type, proc, target, ref, iref);
+@@ -1499,6 +1613,13 @@ public:
+         return kIOReturnSuccess;
+     }
+     IOReturn unregisterInterrupt(void *iref) override {
++        if (iref == &fConnectToken) {
++            fConnectEnabled = false;
++            fConnectProc = nullptr;
++            fConnectTarget = nullptr;
++            fConnectRef = nullptr;
++            return kIOReturnSuccess;
++        }
+         if (iref != &fVblToken) return IONDRVFramebuffer::unregisterInterrupt(iref);
+         fVblStop = true; fVblEnabled = false;   // a tick already running sees fVblStop first and does not re-arm
+         if (fVblCall) thread_call_cancel(fVblCall);
+@@ -1507,18 +1628,34 @@ public:
+         return kIOReturnSuccess;
+     }
+     IOReturn setInterruptState(void *iref, UInt32 state) override {
++        if (iref == &fConnectToken) {
++            fConnectEnabled = (state != kDisabledInterruptState);
++            return kIOReturnSuccess;
++        }
+         if (iref != &fVblToken) return IONDRVFramebuffer::setInterruptState(iref, state);
+         fVblEnabled = state != kDisabledInterruptState;
+         return kIOReturnSuccess;
+     }
+-    bool hasDDCConnect(IOIndex ci) override { return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci); }
++    bool hasDDCConnect(IOIndex ci) override {
++        if (fMuxOffline) return false;
++        return fEdidLen ? true : IONDRVFramebuffer::hasDDCConnect(ci);
++    }
+     IOReturn getDDCBlock(IOIndex ci, UInt32 block, IOSelect type, IOOptionBits opt, UInt8 *data, IOByteCount *len) override {
++        if (fMuxOffline) return kIOReturnUnsupported;
+         if (!fEdidLen) return IONDRVFramebuffer::getDDCBlock(ci, block, type, opt, data, len);
+         if (!data || !len || block < 1 || (int)(block * 128) > fEdidLen) return kIOReturnUnsupported;
+         IOByteCount n = *len < 128 ? *len : 128; bcopy(fEdid + (block - 1) * 128, data, n); *len = n;
+         return kIOReturnSuccess;
+     }
+     IOReturn getAttributeForConnection(IOIndex ci, IOSelect attr, uintptr_t *value) override {
++        if (fMuxOffline) {
++            if (attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
++            if (attr == kConnectionSupportsAppleSense || attr == kConnectionSupportsLLDDCSense) return kIOReturnUnsupported;
++            if ((attr == kConnectionEnable || attr == kConnectionCheckEnable) && value) {
++                *value = 0;
++                return kIOReturnSuccess;
++            }
++        }
+         if (fEdidLen && attr == kConnectionSupportsHLDDCSense) return kIOReturnSuccess;
+         if (fHiDpiOn && value) {
+             if (attr == kConnectionColorModesSupported || attr == kConnectionColorMode) {
+@@ -1569,6 +1706,7 @@ public:
+     }
+     // <backlight> and a TFT panel, the other half of AppleBacklightDisplay's probe
+     IOReturn getAppleSense(IOIndex ci, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
++        if (fMuxOffline) return kIOReturnNotAttached;
+         if (xifbBlGet() < 0) return IONDRVFramebuffer::getAppleSense(ci, senseType, primary, extended, displayType);
+         if (senseType) *senseType = 0;
+         if (primary) *primary = 0;
+@@ -1722,6 +1860,10 @@ public:
+         return kIOReturnSuccess;
+     }
+     IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID displayMode, IOOptionBits *flags) override {
++        if (fMuxOffline) {
++            if (flags) *flags = 0;
++            return kIOReturnSuccess;
++        }
+         if (!fHiDpiOn || displayMode == fBootMode) {
+             IOReturn r = IONDRVFramebuffer::connectFlags(connectIndex, displayMode, flags);
+             if (r == kIOReturnSuccess && flags && fHiDpiOn)
+@@ -1833,6 +1975,19 @@ static int xifb_blank_sysctl SYSCTL_HANDLER_ARGS
+     if (gXifbMain) gXifbMain->setPanelBlank(v != 0);
+     return 0;
+ }
++static int xifb_mux_park_sysctl SYSCTL_HANDLER_ARGS
++{
++    int v = gMuxParked;
++    const int e = sysctl_handle_int(oidp, &v, 0, req);
++    if (e || !req->newptr) return e;
++    if (!xifbMuxArmed()) {
++        XIFBLOG("mux-park=%d refused (boot with xegfxmux=arm)", v);
++        return EPERM;
++    }
++    if (v < 0 || v > 2) return EINVAL;
++    if (gXifbMain) gXifbMain->setMuxParkMode(v);
++    return 0;
++}
+ static int xifb_hw_hz_sysctl SYSCTL_HANDLER_ARGS
+ {
+     int v = gXifbMain ? gXifbMain->measureHwHz100() : 0;
+@@ -1903,7 +2058,9 @@ public:
+         static unsigned seen; if (seen++ < 8) XIFBLOG("backlight: offered display %s (%s) on framebuffer %s (%s), handler under %s",
+             display ? display->getName() : "?", display ? display->getMetaClass()->getClassName() : "?", dfb ? dfb->getName() : "?",
+             dfb ? dfb->getMetaClass()->getClassName() : "?", getProvider() ? getProvider()->getName() : "?");
+-        if (!c || (!OSDynamicCast(XeGfxIntelFramebuffer, dfb) && gAuxMode != 1)) return false;
++        if (!c) return false;
++        if (dfb && strcmp(dfb->getMetaClass()->getClassName(), "NVRMNVDAFramebuffer") == 0) return false;
++        if (!OSDynamicCast(XeGfxIntelFramebuffer, dfb) && (gMuxParked != 0 || gAuxMode != 1)) return false;
+         static IODisplay *taken; if (taken == display) return false;
+         taken = display;
+         const int cur = xifbBlGet();
+@@ -1934,6 +2091,7 @@ public:
+         return true;
+     }
+     bool doIntegerSet(OSDictionary *params, const OSSymbol *name, UInt32 value) override {
++        if (gMuxParked != 0) return true;
+         uint32_t v; uint32_t logMax = XIFB_BL_MAX;
+         if (name == gIODisplayBrightnessKey || name == gIODisplayBrightnessProbeKey) {
+             // <auxbl> 0.10.7: at every login/WindowServer start CoreBrightness puts back ITS idea of the level, which here
+diff --git a/shim/include/xg_i915.h b/shim/include/xg_i915.h
+index 505bcbe..d358c08 100644
+--- a/shim/include/xg_i915.h
++++ b/shim/include/xg_i915.h
+@@ -57,6 +57,10 @@ int xg_i915_pm_resume(void);
+ int xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size);
+ void xg_i915_display_s3_suspend(void);
+ int xg_i915_display_s3_resume(void);
++/* Runtime dynamic MUX helpers (xkpi/src/i915/xg_display_s3.c) */
++int xg_i915_display_mux_status(void);
++int xg_i915_display_mux_teardown(void);
++int xg_i915_display_mux_bringup(void);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/shim/src/xnu/xg_kext.cpp b/shim/src/xnu/xg_kext.cpp
+index c1c9bdc..f9fbd90 100644
+--- a/shim/src/xnu/xg_kext.cpp
++++ b/shim/src/xnu/xg_kext.cpp
+@@ -1133,6 +1133,52 @@ static int xegfx_auto_confirm_sysctl(struct sysctl_oid *, void *, int, struct sy
+ SYSCTL_PROC(_debug, OID_AUTO, xegfx_auto_confirm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+     xegfx_auto_confirm_sysctl, "I", "write 1 to clear the xegfx=1 NVRAM crash-loop boot guard");
+ 
++static bool
++xg_mux_armed(void)
++{
++	static int armed = -1;
++
++	if (armed < 0) {
++		char v[16] = {};
++		armed = (PE_parse_boot_argn("xegfxmux", v, sizeof(v)) && strcmp(v, "arm") == 0) ? 1 : 0;
++	}
++	return armed == 1;
++}
++static int gMuxLastErr = 0;
++static int
++xegfx_mux_status_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	int v = xg_i915_display_mux_status();
++	return SYSCTL_OUT(req, &v, sizeof(v));
++}
++static int
++xegfx_mux_op_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++	int v = gMuxLastErr;
++	int err = sysctl_handle_int(nullptr, &v, 0, req);
++
++	if (err || !req->newptr)
++		return err;
++	if (!xg_mux_armed()) {
++		IOLog("XeGfx: xegfx_mux_op=%d refused (boot with xegfxmux=arm)\n", v);
++		return EPERM;
++	}
++	int rc;
++	if (v == 1)
++		rc = xg_i915_display_mux_teardown();
++	else if (v == 2)
++		rc = xg_i915_display_mux_bringup();
++	else
++		return EINVAL;
++	gMuxLastErr = rc;
++	IOLog("XeGfx: xegfx_mux_op=%d -> %d (status=0x%x)\n", v, rc, xg_i915_display_mux_status());
++	return rc == 0 ? 0 : EIO;
++}
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_mux_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_mux_status_sysctl, "I", "Display 14 MUX status bitmask (0x1 valid, 0x2 pipe, 0x4 ddi, 0x8 pp, 0x10 tcon, 0x20 parked)");
++SYSCTL_PROC(_debug, OID_AUTO, xegfx_mux_op, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
++    xegfx_mux_op_sysctl, "I", "write 1=teardown 2=bringup (requires xegfxmux=arm); read returns last result");
++
+ static struct sysctl_oid *const gOids[] = {
+ 	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem, &sysctl__debug_xegfx_running,
+ 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
+@@ -1140,6 +1186,8 @@ static struct sysctl_oid *const gOids[] = {
+ 	&sysctl__debug_xegfx_trace,
+ 	&sysctl__debug_xegfx_spin,
+ 	&sysctl__debug_xegfx_auto_confirm,
++	&sysctl__debug_xegfx_mux_status,
++	&sysctl__debug_xegfx_mux_op,
+ };
+ 
+ /* Linux's struct va_format, the argument of "%pV" */
+diff --git a/xkpi/src/i915/xg_display_s3.c b/xkpi/src/i915/xg_display_s3.c
+index e5fdf87..00fd7f7 100644
+--- a/xkpi/src/i915/xg_display_s3.c
++++ b/xkpi/src/i915/xg_display_s3.c
+@@ -81,6 +81,8 @@
+ #define D_PIPE_MISC_A		0x70030u
+ #define D_PIPE_CHICKEN_A	0x70038u
+ #define D_PIPE_FRMCOUNT_A	0x70040u
++#define D_CUR_CTL_A		0x70080u
++#define D_CUR_BASE_A		0x70084u
+ #define D_CUR_WM0_A		0x70140u
+ #define D_CUR_WM_TRANS_A	0x70168u
+ #define D_CUR_BUF_CFG_A		0x7017cu
+@@ -199,6 +201,8 @@ struct xg_disp_s3_state {
+ 	u8 tcon_ctl;
+ 	u8 tcon_nits[4];
+ 	u8 has_tcon;
++	u8 edp_bl[8];
++	u8 has_edp_bl;
+ 
+ 	/* Transcoder A / Pipe A / VRR / Watermarks / Plane 1A */
+ 	u32 trans_clk_sel;
+@@ -225,6 +229,9 @@ struct xg_disp_s3_state {
+ 	u32 ggtt_surf;
+ 	u32 ggtt_pages;
+ 	u64 *ggtt_ptes;
++
++	/* Runtime MUX state */
++	u8 mux_parked;
+ };
+ 
+ static struct xg_disp_s3_state s3d;
+@@ -716,6 +723,10 @@ xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size
+ 		}
+ 	}
+ 
++	/* Snapshot VESA eDP backlight DPCD 0x720..0x727 (dGPU drivers switch 0x720/0x721/0x724) */
++	if (dpcd_rd(mmio, 0x720u, s3d.edp_bl, 8) == 8)
++		s3d.has_edp_bl = 1;
++
+ 	/* Snapshot GOP framebuffer GGTT PTEs so S3 wake restores the exact boot scanout */
+ 	stride = (s3d.plane_stride & 0x7ffu) * 64u;
+ 	h = ((s3d.plane_size >> 16) & 0xfffu) + 1u;
+@@ -742,9 +753,10 @@ xg_i915_display_s3_snapshot(unsigned int boot_surf, unsigned long long boot_size
+ 	}
+ 
+ 	s3d.valid = true;
+-	printf("xegfx: display S3 snapshot saved (surf=0x%08x pages=%u vtot=%08x cdclk=%08x/%08x dp101=%02x dp115=%02x pll0=%02x%02x%02x%02x)\n",
++	printf("xegfx: display S3 snapshot saved (surf=0x%08x pages=%u vtot=%08x cdclk=%08x/%08x dp101=%02x dp107=%02x dp10a=%02x dp115=%02x bl=%u pll0=%02x%02x%02x%02x)\n",
+ 	       s3d.plane_surf, s3d.ggtt_pages, s3d.vtotal, s3d.cdclk_ctl, s3d.cdclk_pll_enable,
+-	       s3d.lane_count_set, s3d.link_rate_set,
++	       s3d.lane_count_set, s3d.downspread_ctrl, s3d.edp_cfg_set, s3d.link_rate_set,
++	       (unsigned)s3d.has_edp_bl,
+ 	       s3d.c10_pll[0], s3d.c10_pll[1], s3d.c10_pll[2], s3d.c10_pll[3]);
+ 	pci_dev_put(pdev);
+ 	return 0;
+@@ -756,7 +768,7 @@ xg_i915_display_s3_suspend(void)
+ 	struct drm_i915_private *i915;
+ 	struct pci_dev *pdev;
+ 	volatile u8 *mmio;
+-	u8 tnits[4];
++	u8 tnits[4], dp107 = 0;
+ 	int i;
+ 
+ 	if (!s3d.valid)
+@@ -774,8 +786,11 @@ xg_i915_display_s3_suspend(void)
+ 			s3d.plane_wm[i] = d_rd(mmio, D_PLANE_WM0_1_A + (u32)i * 4u);
+ 		s3d.plane_wm_trans = d_rd(mmio, D_PLANE_WM_TRANS_1_A);
+ 		s3d.plane_buf_cfg = d_rd(mmio, D_PLANE_BUF_CFG_1_A);
+-		if (s3d.has_tcon && dpcd_rd(mmio, 0x354u, tnits, 4) == 4)
++		if (s3d.has_tcon && dpcd_rd(mmio, 0x354u, tnits, 4) == 4 &&
++		    (tnits[0] | tnits[1] | tnits[2] | tnits[3]) != 0)
+ 			memcpy(s3d.tcon_nits, tnits, 4);
++		if (dpcd_rd(mmio, 0x107u, &dp107, 1) == 1)
++			s3d.downspread_ctrl = dp107;
+ 	}
+ 	pci_dev_put(pdev);
+ }
+@@ -808,53 +823,75 @@ xg_i915_display_s3_resume(void)
+ 		return 0;
+ 	}
+ 
+-	/* 1. Core, Power Wells, CDCLK, DBUF, MBUS, PMdemand */
+-	d_wr(mmio, D_DC_STATE_EN, 0);
+-	d_wr(mmio, D_NDE_RSTWRN_OPT, s3d.nde_rstwrn_opt);
+-	d_wr(mmio, D_GEN8_CHICKEN_DCPR_1, s3d.chicken_dcpr_1);
+-	d_wr(mmio, D_SOUTH_CHICKEN1, s3d.south_chicken1);
+-	d_wr(mmio, D_RAWCLK_FREQ, s3d.rawclk_freq);
++	/* 1. Core, Power Wells, CDCLK, DBUF, MBUS, PMdemand (skip already-live blocks for runtime MUX return) */
++	bool need_pmdemand = false;
++	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x1u) || !(d_rd(mmio, D_CDCLK_PLL_ENABLE) & (1u << 30))) {
++		d_wr(mmio, D_DC_STATE_EN, 0);
++		d_wr(mmio, D_NDE_RSTWRN_OPT, s3d.nde_rstwrn_opt);
++		d_wr(mmio, D_GEN8_CHICKEN_DCPR_1, s3d.chicken_dcpr_1);
++		d_wr(mmio, D_SOUTH_CHICKEN1, s3d.south_chicken1);
++		d_wr(mmio, D_RAWCLK_FREQ, s3d.rawclk_freq);
++		need_pmdemand = true;
++	}
+ 
+ 	/* Enable PW_1 */
+-	d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x2u);
+-	(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x1u, 0x1u, 5000);
+-	(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 26, 1u << 26, 5000);
+-
+-	/* Enable CDCLK PLL + squash + CDCLK_CTL */
+-	d_wr(mmio, D_CDCLK_SQUASH_CTL, 0);
+-	val = s3d.cdclk_pll_enable & 0xffu;
+-	d_wr(mmio, D_CDCLK_PLL_ENABLE, val);
+-	d_wr(mmio, D_CDCLK_PLL_ENABLE, val | (1u << 31));
+-	(void)d_wait_mask(mmio, D_CDCLK_PLL_ENABLE, 1u << 30, 1u << 30, 5000);
+-	d_wr(mmio, D_CDCLK_SQUASH_CTL, s3d.cdclk_squash_ctl);
+-	d_wr(mmio, D_CDCLK_CTL, s3d.cdclk_ctl);
++	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x1u)) {
++		d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x2u);
++		(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x1u, 0x1u, 5000);
++		(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 26, 1u << 26, 5000);
++		need_pmdemand = true;
++	}
++
++	/* Enable CDCLK PLL + squash + CDCLK_CTL (never glitch an already-locked PLL) */
++	if (!(d_rd(mmio, D_CDCLK_PLL_ENABLE) & (1u << 30))) {
++		d_wr(mmio, D_CDCLK_SQUASH_CTL, 0);
++		val = s3d.cdclk_pll_enable & 0xffu;
++		d_wr(mmio, D_CDCLK_PLL_ENABLE, val);
++		d_wr(mmio, D_CDCLK_PLL_ENABLE, val | (1u << 31));
++		(void)d_wait_mask(mmio, D_CDCLK_PLL_ENABLE, 1u << 30, 1u << 30, 5000);
++		d_wr(mmio, D_CDCLK_SQUASH_CTL, s3d.cdclk_squash_ctl);
++		d_wr(mmio, D_CDCLK_CTL, s3d.cdclk_ctl);
++		need_pmdemand = true;
++	}
+ 
+ 	/* MBUS & DBUF */
+-	d_wr(mmio, D_MBUS_CTL, s3d.mbus_ctl);
+-	d_wr(mmio, D_MBUS_ABOX_CTL0, s3d.mbus_abox[0]);
+-	d_wr(mmio, D_MBUS_ABOX_CTL1, s3d.mbus_abox[1]);
+-	d_wr(mmio, D_MBUS_ABOX_CTL2, s3d.mbus_abox[2]);
+-	d_wr(mmio, D_DBUF_CTL_S0, s3d.dbuf_ctl_s0 | (1u << 31));
+-	(void)d_wait_mask(mmio, D_DBUF_CTL_S0, 1u << 30, 1u << 30, 5000);
+-	if (s3d.dbuf_ctl_s1 & (1u << 31)) {
++	if (!(d_rd(mmio, D_DBUF_CTL_S0) & (1u << 30))) {
++		d_wr(mmio, D_MBUS_CTL, s3d.mbus_ctl);
++		d_wr(mmio, D_MBUS_ABOX_CTL0, s3d.mbus_abox[0]);
++		d_wr(mmio, D_MBUS_ABOX_CTL1, s3d.mbus_abox[1]);
++		d_wr(mmio, D_MBUS_ABOX_CTL2, s3d.mbus_abox[2]);
++		d_wr(mmio, D_DBUF_CTL_S0, s3d.dbuf_ctl_s0 | (1u << 31));
++		(void)d_wait_mask(mmio, D_DBUF_CTL_S0, 1u << 30, 1u << 30, 5000);
++		need_pmdemand = true;
++	}
++	if ((s3d.dbuf_ctl_s1 & (1u << 31)) && !(d_rd(mmio, D_DBUF_CTL_S1) & (1u << 30))) {
+ 		d_wr(mmio, D_DBUF_CTL_S1, s3d.dbuf_ctl_s1 | (1u << 31));
+ 		(void)d_wait_mask(mmio, D_DBUF_CTL_S1, 1u << 30, 1u << 30, 5000);
++		need_pmdemand = true;
+ 	}
+ 
+ 	/* Enable PW_2 and PW_A */
+-	d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x8u);
+-	(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x4u, 0x4u, 5000);
+-	(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 25, 1u << 25, 5000);
+-	d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x800u);
+-	(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x400u, 0x400u, 5000);
+-	(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 21, 1u << 21, 5000);
+-
+-	/* Program PMdemand */
+-	(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
+-	d_wr(mmio, D_PMDEMAND_REQ0, s3d.pmdemand[0]);
+-	d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] & ~(1u << 31));
+-	d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] | (1u << 31));
+-	(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
++	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x4u)) {
++		d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x8u);
++		(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x4u, 0x4u, 5000);
++		(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 25, 1u << 25, 5000);
++		need_pmdemand = true;
++	}
++	if (!(d_rd(mmio, D_PWR_WELL_CTL2) & 0x400u)) {
++		d_wr(mmio, D_PWR_WELL_CTL2, d_rd(mmio, D_PWR_WELL_CTL2) | 0x800u);
++		(void)d_wait_mask(mmio, D_PWR_WELL_CTL2, 0x400u, 0x400u, 5000);
++		(void)d_wait_mask(mmio, D_FUSE_STATUS, 1u << 21, 1u << 21, 5000);
++		need_pmdemand = true;
++	}
++
++	/* Program PMdemand only when core/power wells were re-initialized */
++	if (need_pmdemand) {
++		(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
++		d_wr(mmio, D_PMDEMAND_REQ0, s3d.pmdemand[0]);
++		d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] & ~(1u << 31));
++		d_wr(mmio, D_PMDEMAND_REQ1, s3d.pmdemand[1] | (1u << 31));
++		(void)d_wait_mask(mmio, D_PMDEMAND_REQ1, 1u << 31, 0, 10000);
++	}
+ 
+ 	/* 2. Panel Power Sequencer (PPS) & AUX A */
+ 	d_wr(mmio, D_PP_ON_DELAYS, s3d.pp_on_delays);
+@@ -951,6 +988,7 @@ xg_i915_display_s3_resume(void)
+ 	/* Write DPCD link config (NEVER write 0x100 when eDP 1.4 uses 0x115!) */
+ 	(void)dpcd_wr1(mmio, 0x107u, s3d.downspread_ctrl);
+ 	(void)dpcd_wr1(mmio, 0x108u, s3d.coding_set);
++	(void)dpcd_wr1(mmio, 0x10au, s3d.edp_cfg_set);
+ 	if (s3d.link_bw_set != 0) {
+ 		(void)dpcd_wr1(mmio, 0x100u, s3d.link_bw_set);
+ 		(void)dpcd_wr1(mmio, 0x101u, s3d.lane_count_set);
+@@ -1034,6 +1072,7 @@ xg_i915_display_s3_resume(void)
+ 	d_wr(mmio, D_DP_TP_CTL_A, (s3d.dp_tp_ctl & ~(7u << 8)) | (3u << 8) | (1u << 31));
+ 	(void)d_rd(mmio, D_DP_TP_CTL_A);
+ 	(void)dpcd_wr1(mmio, 0x102u, 0x00u);
++	(void)dpcd_wr1(mmio, 0x10au, s3d.edp_cfg_set);
+ 
+ 	/* 5. Transcoder A, Pipe A, VRR, Watermarks, GGTT PTEs, Primary Plane 1A */
+ 	d_wr(mmio, D_PIPE_SRCSZ_A, s3d.pipe_srcsz);
+@@ -1101,13 +1140,22 @@ xg_i915_display_s3_resume(void)
+ 	/* Clear temporary VDD force while keeping PANEL_POWER_ON | BACKLIGHT_ENABLE */
+ 	d_wr(mmio, D_PP_CONTROL, s3d.pp_control);
+ 
+-	/* Restore Intel TCON AUX backlight */
++	/* Restore boot VESA eDP backlight DPCD before Intel TCON nits control */
++	if (s3d.has_edp_bl)
++		(void)dpcd_wr(mmio, 0x720u, s3d.edp_bl, 8);
++
++	/* Restore Intel TCON AUX backlight (9 bytes clears dGPU OUI device string at 0x303..0x308) */
+ 	if (s3d.has_tcon) {
+-		static const u8 oui[3] = { 0x00u, 0xaau, 0x01u };
++		static const u8 oui[9] = { 0x00u, 0xaau, 0x01u, 0, 0, 0, 0, 0, 0 };
+ 		u8 ctl = 0;
+-		(void)dpcd_wr(mmio, 0x300u, oui, 3);
++		(void)dpcd_wr(mmio, 0x300u, oui, 9);
+ 		msleep(30);
+-		(void)dpcd_wr(mmio, 0x354u, s3d.tcon_nits, 4);
++		if (s3d.mux_parked) {
++			static const u8 zero_nits[4] = { 0, 0, 0, 0 };
++			(void)dpcd_wr(mmio, 0x354u, zero_nits, 4);
++		} else {
++			(void)dpcd_wr(mmio, 0x354u, s3d.tcon_nits, 4);
++		}
+ 		if (dpcd_rd(mmio, 0x344u, &ctl, 1) == 1 && !(ctl & 0x10u))
+ 			(void)dpcd_wr1(mmio, 0x344u, (u8)(ctl | 0x10u));
+ 	}
+@@ -1125,6 +1173,142 @@ xg_i915_display_s3_resume(void)
+ 	       d_rd(mmio, D_PLANE_SURF_1_A),
+ 	       d_rd(mmio, D_CUR_BUF_CFG_A),
+ 	       d_rd(mmio, D_PLANE_BUF_CFG_1_A));
++	if (cr_ok && eq_ok && frm1 != frm0)
++		s3d.mux_parked = 0;
+ 	pci_dev_put(pdev);
+ 	return (cr_ok && eq_ok && frm1 != frm0) ? 0 : -EIO;
+ }
++
++int
++xg_i915_display_mux_status(void)
++{
++	struct drm_i915_private *i915;
++	struct pci_dev *pdev;
++	volatile u8 *mmio;
++	int mask = 0;
++
++	if (s3d.valid)
++		mask |= 0x01;
++	if (s3d.has_tcon)
++		mask |= 0x10;
++	if (s3d.mux_parked)
++		mask |= 0x20;
++	i915 = xg_disp_find_i915(&pdev);
++	if (!i915)
++		return mask;
++	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
++	if (mmio) {
++		if (d_rd(mmio, D_TRANS_CONF_A) & 0x80000000u)
++			mask |= 0x02;
++		if (d_rd(mmio, D_DDI_BUF_CTL_A) & 0x80000000u)
++			mask |= 0x04;
++		if (d_rd(mmio, D_PP_STATUS) & 0x80000000u)
++			mask |= 0x08;
++	}
++	pci_dev_put(pdev);
++	return mask;
++}
++
++int
++xg_i915_display_mux_teardown(void)
++{
++	struct drm_i915_private *i915;
++	struct pci_dev *pdev;
++	volatile u8 *mmio;
++	u32 frm0, v;
++	int i;
++
++	if (!s3d.valid)
++		return -EINVAL;
++	xg_i915_display_s3_suspend();
++	i915 = xg_disp_find_i915(&pdev);
++	if (!i915)
++		return -ENODEV;
++	mmio = (volatile u8 *)to_gt(i915)->uncore->regs;
++	if (!mmio) {
++		pci_dev_put(pdev);
++		return -ENODEV;
++	}
++	if (!(d_rd(mmio, D_TRANS_CONF_A) & 0x80000000u)) {
++		s3d.mux_parked = 1;
++		printf("xegfx: display mux teardown skipped (Transcoder A already off)\n");
++		pci_dev_put(pdev);
++		return 0;
++	}
++
++	/* 0. Blank OLED backlight to 0 nits before tearing down eDP & switching MUX */
++	if (s3d.has_tcon) {
++		static const u8 zero_nits[4] = { 0, 0, 0, 0 };
++		(void)dpcd_wr(mmio, 0x354u, zero_nits, 4);
++		msleep(10);
++	}
++
++	/* 1. Disable Cursor A & Primary Plane 1A, wait up to 1 frame (25 ms) */
++	if (d_rd(mmio, D_CUR_CTL_A) != 0) {
++		d_wr(mmio, D_CUR_CTL_A, 0);
++		d_wr(mmio, D_CUR_BASE_A, 0);
++	}
++	frm0 = d_rd(mmio, D_PIPE_FRMCOUNT_A);
++	v = d_rd(mmio, D_PLANE_CTL_1_A);
++	if (v & 0x80000000u) {
++		d_wr(mmio, D_PLANE_CTL_1_A, v & ~0x80000000u);
++		d_wr(mmio, D_PLANE_SURF_1_A, d_rd(mmio, D_PLANE_SURF_1_A));
++		for (i = 0; i < 25; i++) {
++			if (d_rd(mmio, D_PIPE_FRMCOUNT_A) != frm0)
++				break;
++			msleep(1);
++		}
++	}
++
++	/* 2. Disable VRR & Transcoder A */
++	v = d_rd(mmio, D_TRANS_VRR_CTL_A);
++	if (v & 0x80000000u) {
++		d_wr(mmio, D_TRANS_VRR_CTL_A, v & ~0x80000000u);
++		(void)d_wait_mask(mmio, D_TRANS_VRR_CTL_A, 1u << 30, 0, 20000);
++	}
++	d_wr(mmio, D_TRANS_CONF_A, d_rd(mmio, D_TRANS_CONF_A) & ~0x80000000u);
++	(void)d_wait_mask(mmio, D_TRANS_CONF_A, 1u << 30, 0, 50000);
++
++	/* 3. Disable TRANS_DDI_FUNC_CTL_A */
++	d_wr(mmio, D_TRANS_DDI_FUNC_CTL_A, d_rd(mmio, D_TRANS_DDI_FUNC_CTL_A) & ~0x80000000u);
++
++	/* 4. Disable DDI_BUF_CTL_A and wait PHY_IDLE == 1 */
++	d_wr(mmio, D_DDI_BUF_CTL_A, d_rd(mmio, D_DDI_BUF_CTL_A) & ~0x80000000u);
++	(void)d_wait_mask(mmio, D_PORT_BUF_CTL1_A, 1u << 7, 1u << 7, 5000);
++
++	/* 5. Disable D2D link, then DP_TP_CTL_A (matches Display 14 xgd_teardown_traced order) */
++	d_wr(mmio, D_PORT_BUF_CTL1_A, d_rd(mmio, D_PORT_BUF_CTL1_A) & ~(1u << 29));
++	(void)d_wait_mask(mmio, D_PORT_BUF_CTL1_A, 1u << 28, 0, 5000);
++	d_wr(mmio, D_DP_TP_CTL_A, d_rd(mmio, D_DP_TP_CTL_A) & ~0x80000000u);
++
++	/* 6. Clear TRANS_CLK_SEL_A and PCLK_PLL_REQUEST */
++	d_wr(mmio, D_TRANS_CLK_SEL_A, 0);
++	d_wr(mmio, D_PORT_CLOCK_CTL_A, d_rd(mmio, D_PORT_CLOCK_CTL_A) & ~(1u << 31));
++	(void)d_wait_mask(mmio, D_PORT_CLOCK_CTL_A, 1u << 30, 0, 10000);
++
++	/* 7. C10 PHY powerdown, lane reset assert, refclk release */
++	c10_powerdown_change(mmio, 0x3u);
++	d_wr(mmio, D_PORT_BUF_CTL2_A, d_rd(mmio, D_PORT_BUF_CTL2_A) | (3u << 30));
++	(void)d_wait_mask(mmio, D_PORT_BUF_CTL2_A, 3u << 28, 3u << 28, 5000);
++	d_wr(mmio, D_PORT_CLOCK_CTL_A, d_rd(mmio, D_PORT_CLOCK_CTL_A) & ~(1u << 29));
++	(void)d_wait_mask(mmio, D_PORT_CLOCK_CTL_A, 1u << 28, 0, 5000);
++
++	/* 8. Preserve D_PP_CONTROL so panel VDD/BL remain up across the MUX switch */
++	s3d.mux_parked = 1;
++	printf("xegfx: display mux teardown done (tconf=%08x ddi=%08x pbuf1=%08x pclk=%08x ppst=%08x)\n",
++	       d_rd(mmio, D_TRANS_CONF_A),
++	       d_rd(mmio, D_DDI_BUF_CTL_A),
++	       d_rd(mmio, D_PORT_BUF_CTL1_A),
++	       d_rd(mmio, D_PORT_CLOCK_CTL_A),
++	       d_rd(mmio, D_PP_STATUS));
++	pci_dev_put(pdev);
++	return 0;
++}
++
++int
++xg_i915_display_mux_bringup(void)
++{
++	if (!s3d.valid)
++		return -EINVAL;
++	return xg_i915_display_s3_resume();
++}
