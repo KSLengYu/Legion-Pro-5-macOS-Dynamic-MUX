@@ -1,0 +1,18 @@
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index afe4b5f..cc5031f 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -774,8 +774,12 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
+     // IOAccelerator and dereferences 0x80244(out_dev) without a NULL check. When both displays are online
+     // (!nv_headless), expose both GPUs to all user/third-party apps (plus dGPU-listed or OpenGL binaries)
+     // while keeping built-in /System & /usr/libexec daemons offloaded onto Intel iGPU.
++    // Honor explicit nvmtl-dgpu.txt entries even when both displays are online (!nv_headless),
++    // except OpenGL-linked binaries which need both GPUs exposed for AppleMetalOpenGLRenderer.
++    if (wants_dgpu && !uses_gl)
++        return vendor == 0x10de;
+     if (!nv_headless) {
+-        if (wants_dgpu || uses_gl || !nvmtl_is_system_apple_binary(me))
++        if (uses_gl || !nvmtl_is_system_apple_binary(me))
+             return true;
+         return vendor == 0x8086;
+     }

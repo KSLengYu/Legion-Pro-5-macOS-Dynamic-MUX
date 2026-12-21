@@ -7,13 +7,15 @@ is licensed under the Apache License, Version 2.0 (see LICENSE).
 Files under `patches/` are diffs or companions targeting upstream projects and
 remain under their respective upstream licenses:
 
-- NullMoth (`patches/nullmoth-nvrm-mux.patch`, `patches/extra/nvrm/`):
+- NullMoth (`patches/nullmoth-nvrm-mux.patch`, `patches/nullmoth-341-perf-and-linear-barrier.patch`, `patches/nullmoth-341-translate-no-whole-cfg-flatten.patch`, `patches/extra/nvrm/`):
   https://github.com/nullmoth/nvidia-macos-driver
+  Fork (Legion 3.4.1, branch `legion-3.4.1`): https://github.com/KSLengYu/nvidia-macos-driver
   PolyForm-Noncommercial-1.0.0
+  Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
 - NVIDIA open-gpu-kernel-modules 620.70.06 (`patches/620-mux-probe.patch`):
   https://github.com/NVIDIA/open-gpu-kernel-modules
   MIT / GPL-2.0 dual license
-- WTLIntelGfx (`patches/xegfx-mux.patch`):
+- WTLIntelGfx (`patches/xegfx-mux.patch`, `patches/xemtl-dgpu-list-dual-display.patch`):
   https://github.com/watchthelight-labs/WTLIntelGfx
   BSD-2-Clause + PolyForm-Noncommercial-1.0.0
 - LegionHybrid (`patches/legionhybrid-mux.patch`):

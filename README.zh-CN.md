@@ -6,7 +6,7 @@
 
 ## 仓库内容
 
-- **patches/**：4 份补丁（`xegfx-mux.patch`、`nullmoth-nvrm-mux.patch`、`620-mux-probe.patch`、`legionhybrid-mux.patch`）以及 `patches/extra/nvrm/nvrm_mux_probe.{c,h}`。仓库不包含预编译 kext 或 NVIDIA 闭源固件。
+- **patches/**：7 份补丁（`xegfx-mux.patch`、`nullmoth-nvrm-mux.patch`、`620-mux-probe.patch`、`legionhybrid-mux.patch`、`nullmoth-341-perf-and-linear-barrier.patch`、`nullmoth-341-translate-no-whole-cfg-flatten.patch`、`xemtl-dgpu-list-dual-display.patch`）以及 `patches/extra/nvrm/nvrm_mux_probe.{c,h}`。仓库不包含预编译 kext 或 NVIDIA 闭源固件。
 - **legion-mux/**：C 语言协调工具（`legion-mux`），共用 **mux-core/mux_proto.h** 状态机与 **mux-core/test_mux_fsm.c** 单元测试。
 - **legion-mux-menu/**：macOS 菜单栏工具（`LegionMuxMenu.app`），每 2 s 通过 `sysctlbyname` 刷新状态，点击调用 `sudo -n /usr/local/bin/legion-mux toggle`，默认在系统睡眠前自动切回核显。
 - **docs/INTEGRATION.md**：补丁应用顺序、boot-arg、AuxKC 重建命令、安装卸载与回滚步骤。
@@ -36,6 +36,12 @@
 - **核显外屏 Pipe C（`2560x1440@144 Hz`）撕裂**：`XeGfx` 在 Stage 4 预留 8 个 40 MiB `PIN_NOEVICT` GGTT `drm_mm_node` 槽位（Pipe A 4 个 + Pipe C 4 个，经 `IGPU` 属性 `xegfx-xeflip-ggtt-slots` 发布），`XeGfxAccel` 直接使用不再扫洞；Pipe C 补齐 `l10r` 10-bit 支持及同分辨率热插拔复连重置。
 - **内屏 OLED 亮度在开机、切换 HiDPI 与热插拔时掉回 `3/1024` 或 `0`**：`XeGfxIntelFB` 在 `AppleBacklightDisplay` 上忽略 `linear-*` 写回（保留普通 `AppleDisplay` 路径），屏蔽重配窗口内的伪 `brightness = 0` 熄屏和极低 `brightness-probe` 写回，并在 `xifbBlPublish()` 同步回写线性参数。
 
+## 用户态驱动补丁
+
+- **nullmoth-341-perf-and-linear-barrier.patch**：修复 `NVMTLDriver` 通过 `_parent`/`_viewParent` 传递 mixed-linear barrier 的问题，缓存 `NVMTLDevice.m` 里的静态 `CFSTR` key，将 `<surfpin>` 默认开启范围限定为 `WindowServer` 并加 64 项 2-hit 过滤，增加单 CB 级 `_surfInDone[32]` 去重，以及在保留写后读 barrier 的前提下启用小表面异步 staging 上传（`WindowServer` 内 `<= 1 MiB`，应用内 `<= 4 MiB`）。
+- **nullmoth-341-translate-no-whole-cfg-flatten.patch**：在 `translator/translator/src/native/emitter/functions.rs` 中将 `renest_whole_cfg_dispatch` 限制为 `has_convergent_barrier || (candidate.len() <= 16 && crate::native::cfg::loop_forest_is_empty(&candidate))`，避免带循环的片段着色器命中 `selection:cross-arm-shared` 后绕过 `reloop_nest` 被整函数拍平为单个 switch 状态机。
+- **xemtl-dgpu-list-dual-display.patch**：调整 `XeMTLDriver` 的 `nvmtl_gpu_env_allows()`，在双屏场景（`!nv_headless && wants_dgpu && !uses_gl`）下仍然遵守 `nvmtl-dgpu.txt` 的独显路由。
+
 ## 实测数据（16IAX10，macOS 26.7.3）
 
 - 核显与 RTX 5070 状态下确认显示各自独立的 macOS 壁纸；全部切换中 WindowServer PID `207` 未重启。
@@ -45,6 +51,8 @@
 - `debug.nvrmfb_mux_blank` 在 `to-dgpu` 后 `t=0` 至 `t=1.6 s` 保持 `1`，`t=2.0 s` 自动释放为 `0`（早于 3000 ms 看门狗）。
 - 连续 2 轮 `toggle` 往返均为 `RC=0`，0 个新增崩溃报告。
 - `v1.0.1` 独显启动 -> 核显热插拔 -> 独显热插拔及 MUX 热切：0 次 WindowServer 崩溃；`debug.nvaccel_xeflip=1`，`4+4` 组 `i915-reserved` GGTT 槽位（`81000000 83800000 86000000 88800000` 和 `8b000000 8d800000 90000000 92800000`）；Pipe C `debug.nvaccel_xeflip_ext_flips=1975`、`debug.xegfx_iop_ok_h1=1975`（`debug.nvaccel_xeflip_copied=0`）；`debug.xeintelfb_brightness` 保持 `549`（`563/1024`，NVRAM `3%02`，`debug.xeintelfb_blank=0`）。
+- 应用 `nullmoth-341-translate-no-whole-cfg-flatten.patch` 后，`HORIZON_FRAGMENT_SHADER`（`915x573`，78 个基本块 / 7 个 `while` 循环）生成的 SPIR-V 从 `169,384 B`（1 个循环、78 分支 `OpSwitch`、473 个 phi / 11,862 条 incoming 边）降到 `67,872 B`（7 个循环、158 个 phi / 298 条 incoming 边），单帧着色耗时从 `289.8 ms` 降到 `0.49 ms`，输出像素逐字节一致（`px_t109 = [100,102,156,156]`）。
+- 三份用户态补丁合入后，外接 `LG ULTRAGEAR`（`2560x1440@144 Hz`）首页波纹动效实测：CDP `rAF` 从 `11.2 FPS` 升至 `143.6 FPS`（`p50=6.9 ms`、`p95=8.4 ms`、`max=8.8 ms`、`over16=0`、`over33=0`），`debug.nvaccel_iop_flips` 从 `9.6/s` 升至 `140.5/s`（平均翻页 `208.9 us`），`debug.nvaccel_surface_gpu_timeouts` 从 `+17` 降为 `0`，`debug.nvaccel_res_new` 从 `140.5/s` 降为 `10.0/s`（空闲 `0-1.0/s`），RTX 5070 GPU Core 占用从 `99%` 降到 `0-26%`。
 
 ## 安全门控
 
@@ -76,6 +84,7 @@ bash legion-mux-menu/build.sh
 ## 上游项目
 
 - NullMoth（`PolyForm-Noncommercial-1.0.0`）：https://github.com/nullmoth/nvidia-macos-driver
+- NullMoth 魔改仓库（Legion `3.4.1` 分支 `legion-3.4.1`，`PolyForm-Noncommercial-1.0.0`）：https://github.com/KSLengYu/nvidia-macos-driver/tree/legion-3.4.1
 - WTLIntelGfx（`BSD-2-Clause` + `PolyForm-Noncommercial-1.0.0`）：https://github.com/watchthelight-labs/WTLIntelGfx
 - NVIDIA open-gpu-kernel-modules 620.70.06（`MIT` / `GPL-2.0`）：https://github.com/NVIDIA/open-gpu-kernel-modules
 - LegionHybrid（`BSD-2-Clause`）：https://github.com/KSLengYu/LegionHybrid

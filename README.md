@@ -6,7 +6,7 @@ Live internal-panel display MUX switching (`Intel Arrow Lake-HX iGPU <-> NVIDIA 
 
 ## What this repo holds
 
-- **patches/**: four diffs (`xegfx-mux.patch`, `nullmoth-nvrm-mux.patch`, `620-mux-probe.patch`, `legionhybrid-mux.patch`) plus `patches/extra/nvrm/nvrm_mux_probe.{c,h}`. No proprietary NVIDIA blobs or prebuilt kexts are redistributed here.
+- **patches/**: seven diffs (`xegfx-mux.patch`, `nullmoth-nvrm-mux.patch`, `620-mux-probe.patch`, `legionhybrid-mux.patch`, `nullmoth-341-perf-and-linear-barrier.patch`, `nullmoth-341-translate-no-whole-cfg-flatten.patch`, `xemtl-dgpu-list-dual-display.patch`) plus `patches/extra/nvrm/nvrm_mux_probe.{c,h}`. No proprietary NVIDIA blobs or prebuilt kexts are redistributed here.
 - **legion-mux/**: C coordinator CLI (`legion-mux`) sharing the state machine in **mux-core/mux_proto.h** and unit test **mux-core/test_mux_fsm.c**.
 - **legion-mux-menu/**: macOS menu bar utility (`LegionMuxMenu.app`) that polls `sysctlbyname` every 2 s, toggles the MUX via `sudo -n /usr/local/bin/legion-mux toggle`, and switches back to iGPU before system sleep by default.
 - **docs/INTEGRATION.md**: patch apply order, boot-args, AuxKC rebuild command, install, uninstall, and rollback steps.
@@ -36,6 +36,12 @@ Path A (GSP native mux) returns `0x56` (`NV_ERR_NOT_SUPPORTED`) from `GET_DISP_M
 - **External Pipe C (`2560x1440@144 Hz`) tearing**: `XeGfx` reserves 8 x 40 MiB `PIN_NOEVICT` GGTT `drm_mm_node` slots at Stage 4 (4 Pipe A + 4 Pipe C, published on `IGPU` as `xegfx-xeflip-ggtt-slots`), and `XeGfxAccel` uses them directly instead of scanning GGTT holes. Pipe C also gained `l10r` 10-bit support and same-resolution replug reset.
 - **Internal OLED brightness dropping to `3/1024` or `0` on boot, HiDPI mode switch, and hotplug**: `XeGfxIntelFB` ignores `linear-*` writebacks on `AppleBacklightDisplay` (keeping the plain `AppleDisplay` path unchanged), suppresses spurious `brightness = 0` blanking and low `brightness-probe` bursts during display reconfig windows, and updates linear keys in `xifbBlPublish()`.
 
+## Userspace GPU driver patches
+
+- **nullmoth-341-perf-and-linear-barrier.patch**: fixes mixed-linear barrier propagation via `_parent`/`_viewParent` in `NVMTLDriver`, caches static `CFSTR` property keys in `NVMTLDevice.m`, scopes `<surfpin>` default-ON to `WindowServer` with a 64-entry 2-hit filter, deduplicates per-CB surface-in tracking (`_surfInDone[32]`), and enables async small-surface staging uploads (`<= 1 MiB` in `WindowServer`, `<= 4 MiB` in apps) while keeping write-after-read barriers.
+- **nullmoth-341-translate-no-whole-cfg-flatten.patch**: gates `renest_whole_cfg_dispatch` in `translator/translator/src/native/emitter/functions.rs` to `has_convergent_barrier || (candidate.len() <= 16 && crate::native::cfg::loop_forest_is_empty(&candidate))`. Without this guard, multi-loop fragment shaders that hit `selection:cross-arm-shared` bypass `reloop_nest` and flatten the entire function into a single switch state machine.
+- **xemtl-dgpu-list-dual-display.patch**: updates `nvmtl_gpu_env_allows()` in `XeMTLDriver` so `nvmtl-dgpu.txt` routing still applies in dual-display setups (`!nv_headless && wants_dgpu && !uses_gl`).
+
 ## Measured results (16IAX10, macOS 26.7.3)
 
 - Distinct macOS wallpapers confirmed on RTX 5070 vs Intel iGPU; WindowServer PID `207` stayed running across all switches.
@@ -45,6 +51,8 @@ Path A (GSP native mux) returns `0x56` (`NV_ERR_NOT_SUPPORTED`) from `GET_DISP_M
 - `debug.nvrmfb_mux_blank` held `1` from `t=0` to `t=1.6 s` after `to-dgpu` and released to `0` by `t=2.0 s` (ahead of the 3000 ms safety timer).
 - 2 consecutive `toggle` round trips completed with `RC=0` and 0 new crash reports.
 - `v1.0.1` dGPU boot -> iGPU hotplug -> dGPU hotplug + live MUX toggle: 0 WindowServer crashes. `debug.nvaccel_xeflip=1` with `4+4` `i915-reserved` GGTT slots (`81000000 83800000 86000000 88800000` and `8b000000 8d800000 90000000 92800000`); Pipe C `debug.nvaccel_xeflip_ext_flips=1975`, `debug.xegfx_iop_ok_h1=1975` (`debug.nvaccel_xeflip_copied=0`); `debug.xeintelfb_brightness` held at `549` (`563/1024`, NVRAM `3%02`, `debug.xeintelfb_blank=0`).
+- `HORIZON_FRAGMENT_SHADER` (`915x573`, 78 blocks / 7 `while` loops) after `nullmoth-341-translate-no-whole-cfg-flatten.patch`: SPIR-V dropped from `169,384 B` (1 loop, 78-case `OpSwitch`, 473 phis / 11,862 incoming edges) to `67,872 B` (7 loops, 158 phis / 298 incoming edges), shader time dropped from `289.8 ms` to `0.49 ms` with identical rendered pixel output (`px_t109 = [100,102,156,156]`).
+- Active Home ripple on `LG ULTRAGEAR` (`2560x1440@144 Hz`) with all three userspace patches: CDP `rAF` rose from `11.2 FPS` to `143.6 FPS` (`p50=6.9 ms`, `p95=8.4 ms`, `max=8.8 ms`, `over16=0`, `over33=0`), `debug.nvaccel_iop_flips` rose from `9.6/s` to `140.5/s` (avg flip `208.9 us`), `debug.nvaccel_surface_gpu_timeouts` dropped from `+17` to `0`, `debug.nvaccel_res_new` dropped from `140.5/s` to `10.0/s` (`0-1.0/s` idle), and RTX 5070 GPU Core usage dropped from `99%` to `0-26%`.
 
 ## Safety gating
 
@@ -76,6 +84,7 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for patch application, AuxKC rebu
 ## Upstream projects
 
 - NullMoth (`PolyForm-Noncommercial-1.0.0`): https://github.com/nullmoth/nvidia-macos-driver
+- NullMoth fork (Legion `3.4.1` branch `legion-3.4.1`, `PolyForm-Noncommercial-1.0.0`): https://github.com/KSLengYu/nvidia-macos-driver/tree/legion-3.4.1
 - WTLIntelGfx (`BSD-2-Clause` + `PolyForm-Noncommercial-1.0.0`): https://github.com/watchthelight-labs/WTLIntelGfx
 - NVIDIA open-gpu-kernel-modules 620.70.06 (`MIT` / `GPL-2.0`): https://github.com/NVIDIA/open-gpu-kernel-modules
 - LegionHybrid (`BSD-2-Clause`): https://github.com/KSLengYu/LegionHybrid
