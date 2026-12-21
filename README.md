@@ -84,7 +84,7 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for patch application, AuxKC rebu
 ## Upstream projects
 
 - NullMoth (`PolyForm-Noncommercial-1.0.0`): https://github.com/nullmoth/nvidia-macos-driver
-- NullMoth fork (Legion `3.4.1` branch `legion-3.4.1`, `PolyForm-Noncommercial-1.0.0`): https://github.com/KSLengYu/nvidia-macos-driver/tree/legion-3.4.1
+- LY-NullMoth (Legion `3.4.1` fork, branch `legion-3.4.1`, `PolyForm-Noncommercial-1.0.0`): https://github.com/KSLengYu/LY-NullMoth/tree/legion-3.4.1
 - WTLIntelGfx (`BSD-2-Clause` + `PolyForm-Noncommercial-1.0.0`): https://github.com/watchthelight-labs/WTLIntelGfx
 - NVIDIA open-gpu-kernel-modules 620.70.06 (`MIT` / `GPL-2.0`): https://github.com/NVIDIA/open-gpu-kernel-modules
 - LegionHybrid (`BSD-2-Clause`): https://github.com/KSLengYu/LegionHybrid

@@ -84,7 +84,7 @@ bash legion-mux-menu/build.sh
 ## 上游项目
 
 - NullMoth（`PolyForm-Noncommercial-1.0.0`）：https://github.com/nullmoth/nvidia-macos-driver
-- NullMoth 魔改仓库（Legion `3.4.1` 分支 `legion-3.4.1`，`PolyForm-Noncommercial-1.0.0`）：https://github.com/KSLengYu/nvidia-macos-driver/tree/legion-3.4.1
+- LY-NullMoth（Legion `3.4.1` fork，分支 `legion-3.4.1`，`PolyForm-Noncommercial-1.0.0`）：https://github.com/KSLengYu/LY-NullMoth/tree/legion-3.4.1
 - WTLIntelGfx（`BSD-2-Clause` + `PolyForm-Noncommercial-1.0.0`）：https://github.com/watchthelight-labs/WTLIntelGfx
 - NVIDIA open-gpu-kernel-modules 620.70.06（`MIT` / `GPL-2.0`）：https://github.com/NVIDIA/open-gpu-kernel-modules
 - LegionHybrid（`BSD-2-Clause`）：https://github.com/KSLengYu/LegionHybrid
