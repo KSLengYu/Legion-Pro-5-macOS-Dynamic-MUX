@@ -19,5 +19,5 @@ remain under their respective upstream licenses:
   https://github.com/watchthelight-labs/WTLIntelGfx
   BSD-2-Clause + PolyForm-Noncommercial-1.0.0
 - LegionHybrid (`patches/legionhybrid-mux.patch`):
-  https://github.com/KSLengYu/LegionHybrid
+  https://github.com/KSLengYu/LYLegionHybrid
   BSD-2-Clause

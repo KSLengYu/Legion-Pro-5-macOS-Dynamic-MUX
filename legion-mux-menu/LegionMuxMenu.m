@@ -1,3 +1,6 @@
+// Copyright 2026 KSLengYu
+// SPDX-License-Identifier: Apache-2.0
+
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOMessage.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>

@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 KSLengYu
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 R="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$R/.." && pwd)"

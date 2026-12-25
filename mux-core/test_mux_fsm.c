@@ -1,3 +1,6 @@
+/* Copyright 2026 KSLengYu
+ * SPDX-License-Identifier: Apache-2.0 */
+
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

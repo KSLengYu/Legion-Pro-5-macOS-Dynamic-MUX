@@ -1,3 +1,6 @@
+/* Copyright 2026 KSLengYu
+ * SPDX-License-Identifier: Apache-2.0 */
+
 /*
  * legion-mux — Userspace dynamic display MUX coordinator for Lenovo Legion Pro 5 16IAX10.
  * Uses the shared state machine and validation invariants from mux_proto.h.

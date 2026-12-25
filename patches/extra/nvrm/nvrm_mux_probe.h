@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+
 #ifndef NVRM_MUX_PROBE_H
 #define NVRM_MUX_PROBE_H
 

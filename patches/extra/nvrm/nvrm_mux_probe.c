@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+
 /*
  * Read-only dynamic display MUX probe for NVRM.kext (boot-arg nvrmmuxprobe=1|2).
  * Compiled with RM's own command line via rmcc.py (same pattern as nvrm_pmgr.c).

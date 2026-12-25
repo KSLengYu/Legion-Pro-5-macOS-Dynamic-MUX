@@ -1,3 +1,6 @@
+/* Copyright 2026 KSLengYu
+ * SPDX-License-Identifier: Apache-2.0 */
+
 /*
  * Shared dynamic display MUX protocol & state machine for Lenovo Legion Pro 5 16IAX10
  * (Arrow Lake-HX iGPU 8086:7D67 + RTX 5070 Laptop 10de:2D58 + Parade PS8371 eDP MUX).
