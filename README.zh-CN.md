@@ -27,6 +27,14 @@
 - **内屏切独显后，核显外接显示器移动窗口撕裂**：旧版 `legion-mux` 全局写入 `debug.nvaccel_xeflip=0`，导致 Pipe C（`2560x1440@144 Hz`）从零拷贝 GGTT 翻页退回 CPU `memcpy`（单帧 1.6-11.0 ms）。改为 `debug.nvaccel_xeflip_panel_park`，只停用 Pipe A 且阻止 Pipe A 误占 `gXfExtPipe`。
 - **内屏偶发闪一下深蓝色**：`NVRMFB` 此前在首帧 `flipToMemory #1` 前约 1.85 s 就点亮了 eDP 背光，且只拦截全黑 LUT（`XeGfxExtFB` 直接忽略 `setGammaTable`，因此仅内屏出现）。现加入 `debug.nvrmfb_mux_blank`、`switchMode`/`reflip` 清零 `fKva`、`xg_display_s3.c` 切换前 0 nits 黑幕，以及 `nvrmSetGamma()` 6000 ms 内纯色/偏蓝淡变 LUT 拦截。
 
+## v1.1.0 改动
+
+- **legion-mux** 缓存 `debug.nvrm_mux_state` 到 `/tmp/legion-mux-nvrm.cache`（按 `kern.boottime` 校验），`rtd3_state == 3` 时 `status` 不再唤醒处于 `D3cold` 的独显；新增 `--live` 强制实时读取。
+- 新增 `legion-mux app list [--json]`、`add <entry>`、`remove <entry>...`、`active [--json]`，统一维护 `/Library/GPUBundles/nvmtl-dgpu.txt`；`app active` 在 `D3cold` 或 `nvrm-pm == "suspended"` 时直接返回空列表，不触发唤醒。
+- **LegionMuxMenu.app** 新增「应用显卡分配 (Optimus)」子菜单：显示当前占用 RTX 5070 的进程并支持一键退出、切换前台运行中应用显卡并提供重启弹窗、查看/移出白名单、选择 `.app` 加入独显或用 `NVMTL_GPU=nvidia` 单次启动；重启与退出弹窗显示目标应用自身图标。
+- 新增 **brand/**（`icon-1024.png`、3 份 Tray SVG、`ICON.md`）和 **assets/**（10 尺寸 `AppIcon.icns` 及 3 状态纯黑 alpha `template` PNG），启用机械模式旋钮图标；菜单新增「检查更新…」，从 GitHub Releases API 拉取最新版本，支持 SemVer 比对、信任域名校验和一键下载替换更新。
+- GitHub Release 附带 `LegionMuxMenu-v1.1.0-macOS-x86_64.zip`（含 `LegionMuxMenu.app`、`legion-mux`、`com.kslengyu.legionmux.menu.plist` 与 `install.sh`）；解压后运行 `bash install.sh` 安装并启动。
+
 ## v1.0.1 改动
 
 - **核显插回独显外屏时 WindowServer 崩溃（`CoreDisplay::displayConnectChange+56/+60`）**：`NVRMFB` 在 `nvrmmux=arm` 下预启 2 个离线 FB 槽位，`LegionHybrid` 等待 WindowServer 打开 FB 后再拉起独显。

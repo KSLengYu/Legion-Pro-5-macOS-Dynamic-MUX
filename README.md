@@ -27,6 +27,14 @@ Path A (GSP native mux) returns `0x56` (`NV_ERR_NOT_SUPPORTED`) from `GET_DISP_M
 - **External Pipe C monitor tearing when switching internal panel to dGPU**: the old coordinator turned off `debug.nvaccel_xeflip` globally, dropping Pipe C (`2560x1440@144 Hz`) from zero-copy GGTT flips to CPU `memcpy` (1.6-11.0 ms per frame). Replaced with `debug.nvaccel_xeflip_panel_park`, which parks only Pipe A and blocks Pipe A from claiming `gXfExtPipe`.
 - **Occasional internal-only dark-blue flash**: `NVRMFB` previously lit eDP backlight ~1.85 s before `flipToMemory #1` and only ignored all-black LUTs (while `XeGfxExtFB` ignores `setGammaTable`). Added `debug.nvrmfb_mux_blank`, `fKva` zeroing on `switchMode`/`reflip`, 0-nit blanking before `PS8371` transitions in `xg_display_s3.c`, and solid/blue-lifted fade LUT filtering in `nvrmSetGamma()` for 6000 ms after reconnect.
 
+## v1.1.0 changes
+
+- **legion-mux** caches `debug.nvrm_mux_state` in `/tmp/legion-mux-nvrm.cache` (keyed by `kern.boottime`), so `status` no longer wakes a `D3cold` dGPU; pass `--live` to force a live read.
+- Added `legion-mux app list [--json]`, `add <entry>`, `remove <entry>...`, and `active [--json]` backed by `/Library/GPUBundles/nvmtl-dgpu.txt`. `app active` returns empty immediately when `rtd3_state == 3` or `nvrm-pm == "suspended"`.
+- **LegionMuxMenu.app** gained an Optimus per-app GPU submenu: active RTX 5070 consumer list with quit confirmation, running GUI app toggles with async restart prompt, whitelist management, `.app` picker, and one-shot `NVMTL_GPU=nvidia` launch. Restart and quit alerts display the target app's own icon.
+- Added **brand/** (`icon-1024.png`, 3 Tray SVGs, `ICON.md`) and **assets/** (10-size `AppIcon.icns` and 3-state pure-black alpha template Tray PNGs) for the Precision Mode Dial icon set, plus a `Check for Updates` menu item backed by GitHub Releases API with SemVer comparison, trusted-host validation, and in-place zip update.
+- GitHub Release ships `LegionMuxMenu-v1.1.0-macOS-x86_64.zip` (`LegionMuxMenu.app`, `legion-mux`, `com.kslengyu.legionmux.menu.plist`, and `install.sh`). Extract and run `bash install.sh`.
+
 ## v1.0.1 changes
 
 - **iGPU -> dGPU hotplug `WindowServer` crash (`CoreDisplay::displayConnectChange+56/+60`)**: `NVRMFB` prestarts 2 offline FB slots when `nvrmmux=arm` is set, and `LegionHybrid` waits for WindowServer to open the FB before bringing the dGPU online.

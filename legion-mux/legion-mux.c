@@ -14,9 +14,12 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <libproc.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,13 +27,66 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "mux_proto.h"
 
-#define MUX_LOCK_PATH     "/var/run/legion-mux.lock"
-#define MUX_IGPU_BL_PATH  "/var/run/legion-mux-igpu-bl"
+#define MUX_LOCK_PATH       "/var/run/legion-mux.lock"
+#define MUX_IGPU_BL_PATH    "/var/run/legion-mux-igpu-bl"
+#define MUX_NVRM_CACHE_PATH "/tmp/legion-mux-nvrm.cache"
+#define MUX_DGPU_LIST_PATH  "/Library/GPUBundles/nvmtl-dgpu.txt"
+
+static long long get_boot_sec(void)
+{
+    struct timeval bt = {0};
+    size_t len = sizeof(bt);
+    if (sysctlbyname("kern.boottime", &bt, &len, NULL, 0) != 0)
+        return -1;
+    return (long long)bt.tv_sec;
+}
+
+static bool load_nvrm_mux_cache(char *buf, size_t cap)
+{
+    if (!buf || cap == 0)
+        return false;
+    long long boot = get_boot_sec();
+    if (boot <= 0)
+        return false;
+    FILE *f = fopen(MUX_NVRM_CACHE_PATH, "r");
+    if (!f)
+        return false;
+    char l1[64] = {0};
+    bool ok = false;
+    if (fgets(l1, sizeof(l1), f) != NULL && atoll(l1) == boot) {
+        if (fgets(buf, (int)cap, f) != NULL) {
+            size_t n = strlen(buf);
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+                buf[--n] = '\0';
+            ok = (n > 0);
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static void save_nvrm_mux_cache(const char *raw)
+{
+    if (!raw || !raw[0])
+        return;
+    long long boot = get_boot_sec();
+    if (boot <= 0)
+        return;
+    const char *tmp = MUX_NVRM_CACHE_PATH ".tmp";
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return;
+    fprintf(f, "%lld\n%s\n", boot, raw);
+    fclose(f);
+    chmod(tmp, 0644);
+    rename(tmp, MUX_NVRM_CACHE_PATH);
+}
 
 static int acquire_mux_lock(void)
 {
@@ -171,7 +227,7 @@ struct full_status {
     char nvrm_raw[320];
 };
 
-static void collect_status(struct full_status *fs)
+static void collect_status(struct full_status *fs, bool live_nvrm)
 {
     int v = 0;
     memset(fs, 0, sizeof(*fs));
@@ -194,7 +250,17 @@ static void collect_status(struct full_status *fs)
             fs->env.current_owner = (uint32_t)v;
     }
 
-    if (sysctl_get_str("debug.nvrm_mux_state", fs->nvrm_raw, sizeof(fs->nvrm_raw))) {
+    bool have_raw = false;
+    if (fs->env.dgpu_rtd3_state == 3u) {
+        have_raw = load_nvrm_mux_cache(fs->nvrm_raw, sizeof(fs->nvrm_raw));
+    } else if (!live_nvrm && load_nvrm_mux_cache(fs->nvrm_raw, sizeof(fs->nvrm_raw))) {
+        have_raw = true;
+    } else if (sysctl_get_str("debug.nvrm_mux_state", fs->nvrm_raw, sizeof(fs->nvrm_raw))) {
+        have_raw = true;
+        save_nvrm_mux_cache(fs->nvrm_raw);
+    }
+
+    if (have_raw) {
         uint32_t tmp = 0;
         fs->have_nvrm = true;
         fs->env.dgpu_present = 1u;
@@ -217,6 +283,10 @@ static void collect_status(struct full_status *fs)
                 fs->env.current_owner = tmp;
         }
         if (parse_u32_field(fs->nvrm_raw, "lrst=", &tmp))     fs->nvrm_lrst = tmp;
+    } else if (fs->env.dgpu_rtd3_state == 3u && sysctl_get_int("debug.nvaccel_headless", &v)) {
+        fs->have_nvrm = true;
+        fs->env.dgpu_present = 1u;
+        fs->nvrm_kms_state = 3u;
     }
 
     if (sysctl_get_int("debug.nvrmfb_hotplug", &v)) {
@@ -320,14 +390,19 @@ static void print_status(const struct full_status *fs, bool json)
 static int cmd_probe(void)
 {
     struct full_status fs;
-    collect_status(&fs);
+    collect_status(&fs, false);
+    if (fs.env.dgpu_rtd3_state == 3u) {
+        printf("dGPU is in RTD3 D3cold (0W) — skipping live NVRM probe to avoid waking dGPU\n");
+        print_status(&fs, false);
+        return 0;
+    }
     if (fs.have_lh) {
         (void)sysctl_set_str("debug.legionhybrid", "mux status", false);
     }
     if (fs.have_nvrm && fs.nvrm_level > 0) {
         (void)sysctl_set_str("debug.nvrm_mux_ctrl", "probe", false);
     }
-    collect_status(&fs);
+    collect_status(&fs, true);
     print_status(&fs, false);
     enum mux_path p = mux_select_path(&fs.env, MUX_PATH_AUTO);
     if (p == MUX_PATH_GSP_NATIVE) {
@@ -351,7 +426,7 @@ static int cmd_loopback(bool dry_run)
     }
     int rc_out = 0;
     struct full_status fs;
-    collect_status(&fs);
+    collect_status(&fs, false);
     if (!dry_run && (!fs.have_xegfx || !fs.have_xifb)) {
         fprintf(stderr, "error: XeGfx / XeGfxIntelFB MUX sysctls missing\n");
         rc_out = 2;
@@ -408,7 +483,7 @@ static bool wait_for_nv_owner(bool dry_run, int timeout_ms)
     while (elapsed < timeout_ms) {
         struct full_status st;
         (void)sysctl_set_str("debug.legionhybrid", "mux status", false);
-        collect_status(&st);
+        collect_status(&st, true);
         if (st.env.current_owner == MUX_OWNER_DGPU || st.nvrm_kms_state == 2u)
             return true;
         usleep(100000);
@@ -561,7 +636,7 @@ static int cmd_switch(enum mux_owner target, enum mux_path req_path, bool dry_ru
             goto out;
         }
     }
-    collect_status(&fs);
+    collect_status(&fs, !dry_run && target == MUX_OWNER_DGPU);
 
     if (dry_run) {
         /* Synthesize a valid armed environment when dry-running offline so the full sequence prints clearly. */
@@ -733,6 +808,478 @@ out:
     return rc;
 }
 
+static void json_print_escaped(const char *s)
+{
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        if (*p == '"')       fputs("\\\"", stdout);
+        else if (*p == '\\') fputs("\\\\", stdout);
+        else if (*p == '\b') fputs("\\b", stdout);
+        else if (*p == '\f') fputs("\\f", stdout);
+        else if (*p == '\n') fputs("\\n", stdout);
+        else if (*p == '\r') fputs("\\r", stdout);
+        else if (*p == '\t') fputs("\\t", stdout);
+        else if (*p < 0x20)  printf("\\u%04x", *p);
+        else                 putchar(*p);
+    }
+    putchar('"');
+}
+
+static bool ends_with_dot_app(const char *s)
+{
+    size_t n = strlen(s);
+    return n > 4 && strcasecmp(s + n - 4, ".app") == 0;
+}
+
+static bool normalize_dgpu_entry(const char *raw, char *out, size_t cap)
+{
+    if (!raw || !out || cap == 0)
+        return false;
+    while (*raw == ' ' || *raw == '\t')
+        raw++;
+    size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t'))
+        len--;
+    if (len == 0 || len >= cap || raw[0] == '#')
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c < 0x20)
+            return false;
+    }
+    memcpy(out, raw, len);
+    out[len] = '\0';
+    while (len > 1 && out[len - 1] == '/') {
+        if (len >= 5 && strncasecmp(out + len - 5, ".app/", 5) == 0) {
+            out[--len] = '\0';
+        } else {
+            break;
+        }
+    }
+    return len > 0 && out[0] != '#';
+}
+
+static bool dgpu_entries_equal(const char *a, const char *b)
+{
+    char na[PATH_MAX], nb[PATH_MAX];
+    if (!normalize_dgpu_entry(a, na, sizeof(na)) || !normalize_dgpu_entry(b, nb, sizeof(nb)))
+        return false;
+    if (ends_with_dot_app(na) && ends_with_dot_app(nb))
+        return strcasecmp(na, nb) == 0;
+    return strcmp(na, nb) == 0;
+}
+
+static bool trim_line_entry(const char *line, char *out, size_t cap)
+{
+    if (!line || !out || cap == 0)
+        return false;
+    const char *s = line;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' || s[len - 1] == ' ' || s[len - 1] == '\t'))
+        len--;
+    if (len == 0 || s[0] == '#' || len >= cap)
+        return false;
+    memcpy(out, s, len);
+    out[len] = '\0';
+    return true;
+}
+
+static int cmd_app_list(bool json)
+{
+    FILE *f = fopen(MUX_DGPU_LIST_PATH, "r");
+    if (!f) {
+        if (json)
+            puts("[]");
+        return 0;
+    }
+    if (json)
+        putchar('[');
+    char line[PATH_MAX];
+    char entry[PATH_MAX];
+    bool first = true;
+    while (fgets(line, sizeof(line), f)) {
+        if (!trim_line_entry(line, entry, sizeof(entry)))
+            continue;
+        if (json) {
+            if (!first) fputs(", ", stdout);
+            json_print_escaped(entry);
+            first = false;
+        } else {
+            puts(entry);
+        }
+    }
+    fclose(f);
+    if (json)
+        puts("]");
+    return 0;
+}
+
+static int cmd_app_add(const char *raw_entry)
+{
+    char norm[PATH_MAX];
+    if (!normalize_dgpu_entry(raw_entry, norm, sizeof(norm))) {
+        fprintf(stderr, "error: invalid entry\n");
+        return 2;
+    }
+    FILE *f = fopen(MUX_DGPU_LIST_PATH, "r");
+    char *orig = NULL;
+    size_t orig_len = 0;
+    if (f) {
+        char line[PATH_MAX];
+        char entry[PATH_MAX];
+        while (fgets(line, sizeof(line), f)) {
+            if (trim_line_entry(line, entry, sizeof(entry)) && dgpu_entries_equal(entry, norm)) {
+                fclose(f);
+                printf("Already present: %s\n", norm);
+                return 0;
+            }
+        }
+        rewind(f);
+        size_t cap = 4096;
+        orig = (char *)malloc(cap);
+        if (!orig) {
+            fclose(f);
+            fprintf(stderr, "error: out of memory\n");
+            return 1;
+        }
+        size_t r;
+        while ((r = fread(orig + orig_len, 1, cap - orig_len, f)) > 0) {
+            orig_len += r;
+            if (orig_len == cap) {
+                size_t ncap = cap * 2;
+                char *tmp = (char *)realloc(orig, ncap);
+                if (!tmp) {
+                    free(orig);
+                    fclose(f);
+                    fprintf(stderr, "error: out of memory\n");
+                    return 1;
+                }
+                orig = tmp;
+                cap = ncap;
+            }
+        }
+        fclose(f);
+    }
+
+    const char *tmp_path = MUX_DGPU_LIST_PATH ".tmp";
+    FILE *out = fopen(tmp_path, "w");
+    if (!out) {
+        free(orig);
+        fprintf(stderr, "error: cannot write %s: %s\n", tmp_path, strerror(errno));
+        return 1;
+    }
+    if (orig && orig_len > 0) {
+        fwrite(orig, 1, orig_len, out);
+        if (orig[orig_len - 1] != '\n')
+            fputc('\n', out);
+    } else if (!orig) {
+        fputs("# Apps listed here automatically use NVIDIA RTX 5070 (with NVENC) in Hybrid dual-GPU mode.\n"
+              "# WindowServer and all other apps default to Intel iGPU.\n"
+              "# Override per launch with NVMTL_GPU=nvidia or NVMTL_GPU=intel.\n", out);
+    }
+    fprintf(out, "%s\n", norm);
+    free(orig);
+    if (fflush(out) != 0 || fclose(out) != 0) {
+        fprintf(stderr, "error: write failed for %s: %s\n", tmp_path, strerror(errno));
+        unlink(tmp_path);
+        return 1;
+    }
+    if (chmod(tmp_path, 0644) != 0 || rename(tmp_path, MUX_DGPU_LIST_PATH) != 0) {
+        fprintf(stderr, "error: commit failed for %s: %s\n", MUX_DGPU_LIST_PATH, strerror(errno));
+        unlink(tmp_path);
+        return 1;
+    }
+    printf("Added: %s\n", norm);
+    return 0;
+}
+
+static int cmd_app_remove(int count, char **entries)
+{
+    if (count <= 0) {
+        fprintf(stderr, "error: missing entry to remove\n");
+        return 2;
+    }
+    char targets[64][PATH_MAX];
+    int nt = 0;
+    for (int i = 0; i < count && nt < 64; i++) {
+        if (!normalize_dgpu_entry(entries[i], targets[nt], sizeof(targets[nt]))) {
+            fprintf(stderr, "error: invalid entry: %s\n", entries[i]);
+            return 2;
+        }
+        nt++;
+    }
+    FILE *f = fopen(MUX_DGPU_LIST_PATH, "r");
+    if (!f) {
+        printf("Removed 0 matching entry(s)\n");
+        return 0;
+    }
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        fclose(f);
+        fprintf(stderr, "error: out of memory\n");
+        return 1;
+    }
+    buf[0] = '\0';
+    char line[PATH_MAX];
+    char entry[PATH_MAX];
+    int removed = 0;
+    while (fgets(line, sizeof(line), f)) {
+        bool drop = false;
+        if (trim_line_entry(line, entry, sizeof(entry))) {
+            for (int i = 0; i < nt; i++) {
+                if (dgpu_entries_equal(entry, targets[i])) {
+                    drop = true;
+                    break;
+                }
+            }
+        }
+        if (drop) {
+            removed++;
+            continue;
+        }
+        size_t ll = strlen(line);
+        while (len + ll + 1 > cap) {
+            size_t ncap = cap * 2;
+            char *tmp = (char *)realloc(buf, ncap);
+            if (!tmp) {
+                free(buf);
+                fclose(f);
+                fprintf(stderr, "error: out of memory\n");
+                return 1;
+            }
+            buf = tmp;
+            cap = ncap;
+        }
+        memcpy(buf + len, line, ll);
+        len += ll;
+        buf[len] = '\0';
+    }
+    fclose(f);
+
+    if (removed > 0) {
+        const char *tmp_path = MUX_DGPU_LIST_PATH ".tmp";
+        FILE *out = fopen(tmp_path, "w");
+        if (!out) {
+            free(buf);
+            fprintf(stderr, "error: cannot write %s: %s\n", tmp_path, strerror(errno));
+            return 1;
+        }
+        if (len > 0)
+            fwrite(buf, 1, len, out);
+        if (fflush(out) != 0 || fclose(out) != 0) {
+            free(buf);
+            fprintf(stderr, "error: write failed for %s: %s\n", tmp_path, strerror(errno));
+            unlink(tmp_path);
+            return 1;
+        }
+        if (chmod(tmp_path, 0644) != 0 || rename(tmp_path, MUX_DGPU_LIST_PATH) != 0) {
+            free(buf);
+            fprintf(stderr, "error: commit failed for %s: %s\n", MUX_DGPU_LIST_PATH, strerror(errno));
+            unlink(tmp_path);
+            return 1;
+        }
+    }
+    free(buf);
+    printf("Removed %d matching entry(s)\n", removed);
+    return 0;
+}
+
+struct active_client {
+    int  pid;
+    char name[128];
+    char app[PATH_MAX];
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+};
+
+static void extract_outermost_app(const char *ppath, char *app_out, size_t cap)
+{
+    app_out[0] = '\0';
+    if (!ppath || !ppath[0] || cap == 0)
+        return;
+    const char *p = ppath;
+    while ((p = strcasestr(p, ".app")) != NULL) {
+        char next = p[4];
+        if (next == '/' || next == '\0') {
+            size_t len = (size_t)((p + 4) - ppath);
+            if (len < cap) {
+                memcpy(app_out, ppath, len);
+                app_out[len] = '\0';
+            }
+            return;
+        }
+        p += 4;
+    }
+}
+
+static void record_active_client(io_object_t obj, struct active_client *list, int *count, int max_count)
+{
+    if (*count >= max_count)
+        return;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(obj, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);
+    if (!prop)
+        return;
+    char creator[256] = {0};
+    bool ok = (CFGetTypeID(prop) == CFStringGetTypeID()) &&
+              CFStringGetCString((CFStringRef)prop, creator, sizeof(creator), kCFStringEncodingUTF8);
+    CFRelease(prop);
+    if (!ok)
+        return;
+
+    int pid = 0;
+    if (sscanf(creator, "pid %d,", &pid) != 1 || pid <= 1)
+        return;
+    for (int i = 0; i < *count; i++) {
+        if (list[i].pid == pid)
+            return;
+    }
+
+    char ppath[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    if (proc_pidpath(pid, ppath, sizeof(ppath)) <= 0)
+        return;
+
+    char pname[128] = {0};
+    if (proc_name(pid, pname, sizeof(pname)) <= 0 || pname[0] == '\0') {
+        const char *slash = strrchr(ppath, '/');
+        snprintf(pname, sizeof(pname), "%s", slash ? slash + 1 : ppath);
+    }
+    if (strcmp(pname, "WindowServer") == 0)
+        return;
+
+    struct active_client *ac = &list[*count];
+    ac->pid = pid;
+    snprintf(ac->name, sizeof(ac->name), "%s", pname);
+    snprintf(ac->path, sizeof(ac->path), "%s", ppath);
+    extract_outermost_app(ppath, ac->app, sizeof(ac->app));
+    (*count)++;
+}
+
+static int cmd_app_active(bool json)
+{
+    int rtd3 = -1;
+    if (sysctl_get_int("debug.legionhybrid_rtd3_state", &rtd3) && rtd3 == 3) {
+        if (json)
+            puts("[]");
+        else
+            puts("dGPU is in D3cold (0W sleep); no active apps.");
+        return 0;
+    }
+    io_service_t nvr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRM"));
+    if (nvr != IO_OBJECT_NULL) {
+        bool susp = nvrm_pm_is_suspended(nvr);
+        IOObjectRelease(nvr);
+        if (susp) {
+            if (json)
+                puts("[]");
+            else
+                puts("dGPU is suspended; no active apps.");
+            return 0;
+        }
+    }
+
+    struct active_client clients[256];
+    int count = 0;
+    memset(clients, 0, sizeof(clients));
+
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NVRMUserClient"), &it) == KERN_SUCCESS) {
+        for (io_object_t obj; (obj = IOIteratorNext(it)); IOObjectRelease(obj))
+            record_active_client(obj, clients, &count, 256);
+        IOObjectRelease(it);
+    }
+
+    io_service_t nva = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
+    if (nva != IO_OBJECT_NULL) {
+        io_iterator_t cit = IO_OBJECT_NULL;
+        if (IORegistryEntryGetChildIterator(nva, kIOServicePlane, &cit) == KERN_SUCCESS) {
+            for (io_object_t obj; (obj = IOIteratorNext(cit)); IOObjectRelease(obj)) {
+                if (IOObjectConformsTo(obj, "IOAccelDevice2"))
+                    record_active_client(obj, clients, &count, 256);
+            }
+            IOObjectRelease(cit);
+        }
+        IOObjectRelease(nva);
+    }
+
+    if (json) {
+        putchar('[');
+        for (int i = 0; i < count; i++) {
+            if (i > 0) fputs(", ", stdout);
+            printf("{\"pid\":%d,\"name\":", clients[i].pid);
+            json_print_escaped(clients[i].name);
+            fputs(",\"app\":", stdout);
+            if (clients[i].app[0]) json_print_escaped(clients[i].app);
+            else fputs("null", stdout);
+            fputs(",\"path\":", stdout);
+            json_print_escaped(clients[i].path);
+            putchar('}');
+        }
+        puts("]");
+        return 0;
+    }
+
+    if (count == 0) {
+        puts("No active apps holding RTX 5070.");
+        return 0;
+    }
+    printf("%-7s %-28s %s\n", "PID", "NAME", "APP/PATH");
+    for (int i = 0; i < count; i++) {
+        printf("%-7d %-28s %s\n", clients[i].pid, clients[i].name,
+               clients[i].app[0] ? clients[i].app : clients[i].path);
+    }
+    return 0;
+}
+
+static int cmd_app(int argc, char **argv)
+{
+    if (argc < 1) {
+        fprintf(stderr, "Usage: legion-mux app list [--json] | add <entry> | remove <entry>... | active [--json]\n");
+        return 1;
+    }
+    const char *sub = argv[0];
+    if (strcmp(sub, "list") == 0) {
+        bool json = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--json") == 0) json = true;
+            else {
+                fprintf(stderr, "unknown flag for app list: %s\n", argv[i]);
+                return 1;
+            }
+        }
+        return cmd_app_list(json);
+    }
+    if (strcmp(sub, "active") == 0) {
+        bool json = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--json") == 0) json = true;
+            else {
+                fprintf(stderr, "unknown flag for app active: %s\n", argv[i]);
+                return 1;
+            }
+        }
+        return cmd_app_active(json);
+    }
+    if (strcmp(sub, "add") == 0) {
+        if (argc != 2) {
+            fprintf(stderr, "Usage: legion-mux app add <entry>\n");
+            return 1;
+        }
+        return cmd_app_add(argv[1]);
+    }
+    if (strcmp(sub, "remove") == 0) {
+        if (argc < 2) {
+            fprintf(stderr, "Usage: legion-mux app remove <entry>...\n");
+            return 1;
+        }
+        return cmd_app_remove(argc - 1, argv + 1);
+    }
+    fprintf(stderr, "unknown app subcommand: %s\n", sub);
+    fprintf(stderr, "Usage: legion-mux app list [--json] | add <entry> | remove <entry>... | active [--json]\n");
+    return 1;
+}
+
 static enum mux_path parse_path(const char *s)
 {
     if (strcmp(s, "gsp") == 0)  return MUX_PATH_GSP_NATIVE;
@@ -744,13 +1291,17 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage:\n"
-            "  %s status [--json | --short]\n"
+            "  %s status [--json | --short] [--live]\n"
             "  %s probe\n"
             "  %s loopback-igpu [--dry-run]\n"
             "  %s toggle [--path auto|gsp|acpi] [--dry-run] [--no-lrst]\n"
             "  %s to-dgpu [--path auto|gsp|acpi] [--dry-run] [--no-lrst]\n"
-            "  %s to-igpu [--path auto|gsp|acpi] [--dry-run] [--no-lrst]\n",
-            prog, prog, prog, prog, prog, prog);
+            "  %s to-igpu [--path auto|gsp|acpi] [--dry-run] [--no-lrst]\n"
+            "  %s app list [--json]\n"
+            "  %s app add <entry>\n"
+            "  %s app remove <entry>...\n"
+            "  %s app active [--json]\n",
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -760,9 +1311,12 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *cmd = argv[1];
+    if (strcmp(cmd, "app") == 0)
+        return cmd_app(argc - 2, argv + 2);
     bool dry_run = false;
     bool json = false;
     bool short_out = false;
+    bool live_flag = false;
     bool use_lrst = true;
     enum mux_path req_path = MUX_PATH_AUTO;
 
@@ -770,6 +1324,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--dry-run") == 0)      dry_run = true;
         else if (strcmp(argv[i], "--json") == 0)    json = true;
         else if (strcmp(argv[i], "--short") == 0)   short_out = true;
+        else if (strcmp(argv[i], "--live") == 0)    live_flag = true;
         else if (strcmp(argv[i], "--no-lrst") == 0) use_lrst = false;
         else if (strcmp(argv[i], "--path") == 0 && i + 1 < argc) {
             req_path = parse_path(argv[++i]);
@@ -782,7 +1337,7 @@ int main(int argc, char **argv)
 
     if (strcmp(cmd, "status") == 0) {
         struct full_status fs;
-        collect_status(&fs);
+        collect_status(&fs, live_flag);
         if (short_out) {
             printf("%s (rtd3=D%u)\n",
                    mux_owner_name((enum mux_owner)fs.env.current_owner),
@@ -796,10 +1351,10 @@ int main(int argc, char **argv)
     if (strcmp(cmd, "loopback-igpu") == 0) return cmd_loopback(dry_run);
     if (strcmp(cmd, "toggle") == 0) {
         struct full_status fs;
-        collect_status(&fs);
+        collect_status(&fs, false);
         if (!dry_run && fs.have_lh) {
             (void)sysctl_set_str("debug.legionhybrid", "mux status", false);
-            collect_status(&fs);
+            collect_status(&fs, false);
         }
         if (fs.env.current_owner == MUX_OWNER_IGPU)
             return cmd_switch(MUX_OWNER_DGPU, req_path, dry_run, use_lrst);
