@@ -13,14 +13,20 @@
  *   to-igpu [--path auto|gsp|acpi] [--dry-run] [--no-lrst]
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/graphics/IOGraphicsLib.h>
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <libproc.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <math.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,7 +35,10 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #include "mux_proto.h"
 
@@ -317,7 +326,7 @@ static void collect_status(struct full_status *fs, bool live_nvrm)
     }
     if (sysctl_get_int("debug.xeintelfb_brightness", &v)) {
         fs->xifb_bl_raw = v;
-        fs->env.igpu_brightness_pct = mux_clamp_brightness((v * 100) / 1024);
+        fs->env.igpu_brightness_pct = mux_clamp_brightness((v + 5) / 10);
     }
 
     fs->env.armed = (fs->lh_armed && fs->nvrm_armed && fs->have_xegfx && fs->have_xifb) ? 1u : 0u;
@@ -615,6 +624,465 @@ static bool acquire_dgpu_rtd3_hold(io_connect_t *out_conn, int timeout_ms)
     return false;
 }
 
+static int igpu_raw_to_dgpu_level(int raw_1000)
+{
+    if (raw_1000 < 0) raw_1000 = 0;
+    if (raw_1000 > 1000) raw_1000 = 1000;
+    double pct = 0.8 + 99.2 * ((double)raw_1000 / 1000.0);
+    long long lvl = llround((pct - 5.0) * 65535.0 / 95.0);
+    if (lvl < 0) lvl = 0;
+    if (lvl > 65535) lvl = 65535;
+    return (int)lvl;
+}
+
+static int dgpu_level_to_igpu_raw(int level_65535)
+{
+    if (level_65535 < 0) level_65535 = 0;
+    if (level_65535 > 65535) level_65535 = 65535;
+    double pct = 5.0 + 95.0 * ((double)level_65535 / 65535.0);
+    long long raw = llround((pct - 0.8) * 1000.0 / 99.2);
+    if (raw < 50) raw = 50;
+    if (raw > 1000) raw = 1000;
+    return (int)raw;
+}
+
+static io_service_t find_nvrm_backlight_display(void)
+{
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,
+                                     IOServiceMatching("AppleBacklightDisplay"),
+                                     &it) != KERN_SUCCESS) {
+        return IO_OBJECT_NULL;
+    }
+    io_service_t matched = IO_OBJECT_NULL;
+    for (io_service_t disp; (disp = IOIteratorNext(it)) != IO_OBJECT_NULL; ) {
+        io_service_t cur = disp;
+        IOObjectRetain(cur);
+        bool is_nvrm = false;
+        for (int depth = 0; depth < 6; depth++) {
+            io_service_t parent = IO_OBJECT_NULL;
+            if (IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent) != KERN_SUCCESS ||
+                parent == IO_OBJECT_NULL) {
+                break;
+            }
+            IOObjectRelease(cur);
+            cur = parent;
+            if (IOObjectConformsTo(cur, "NVRMNVDAFramebuffer")) {
+                is_nvrm = true;
+                break;
+            }
+        }
+        IOObjectRelease(cur);
+        if (is_nvrm) {
+            matched = disp;
+            break;
+        }
+        IOObjectRelease(disp);
+    }
+    IOObjectRelease(it);
+    return matched;
+}
+
+static bool read_dgpu_brightness_level(int *out_level)
+{
+    if (!out_level)
+        return false;
+    io_service_t disp = find_nvrm_backlight_display();
+    if (disp != IO_OBJECT_NULL) {
+        float br = -1.0f;
+        IOReturn kr = IODisplayGetFloatParameter(disp, kNilOptions,
+                                                 CFSTR(kIODisplayBrightnessKey), &br);
+        IOObjectRelease(disp);
+        if (kr == kIOReturnSuccess && br >= 0.0f && br <= 1.0f) {
+            *out_level = (int)llround((double)br * 65535.0);
+            return true;
+        }
+    }
+    io_registry_entry_t options = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/options");
+    if (options != IO_OBJECT_NULL) {
+        CFTypeRef val = IORegistryEntryCreateCFProperty(options, CFSTR("nullmoth-backlight"),
+                                                        kCFAllocatorDefault, 0);
+        IOObjectRelease(options);
+        if (val) {
+            bool ok = false;
+            if (CFGetTypeID(val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)val) == 3) {
+                const uint8_t *b = CFDataGetBytePtr((CFDataRef)val);
+                if (b && b[0] == 2) {
+                    *out_level = (int)b[1] | ((int)b[2] << 8);
+                    ok = true;
+                }
+            }
+            CFRelease(val);
+            if (ok)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool write_nvrm_backlight_nvram(int level)
+{
+    if (level < 0) level = 0;
+    if (level > 65535) level = 65535;
+    io_registry_entry_t options = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/options");
+    if (options == IO_OBJECT_NULL)
+        return false;
+    uint8_t bytes[3] = { 0x02, (uint8_t)(level & 0xff), (uint8_t)((level >> 8) & 0xff) };
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, 3);
+    if (!data) {
+        IOObjectRelease(options);
+        return false;
+    }
+    kern_return_t kr = IORegistryEntrySetCFProperty(options, CFSTR("nullmoth-backlight"), data);
+    CFRelease(data);
+    IOObjectRelease(options);
+    return kr == KERN_SUCCESS;
+}
+
+static void ds_set_brightness_if_avail(CGDirectDisplayID disp_id, float val)
+{
+    if (disp_id == 0)
+        return;
+    static void *handle = NULL;
+    static int tried = 0;
+    static int (*ds_set)(CGDirectDisplayID, float) = NULL;
+    if (!tried) {
+        tried = 1;
+        handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+        if (handle)
+            ds_set = (int (*)(CGDirectDisplayID, float))dlsym(handle, "DisplayServicesSetBrightness");
+    }
+    if (ds_set)
+        (void)ds_set(disp_id, val);
+}
+
+static void apply_dgpu_brightness(CGDirectDisplayID builtin_id, int level, int timeout_ms)
+{
+    if (level < 0) level = 0;
+    if (level > 65535) level = 65535;
+    float f = (float)level / 65535.0f;
+    io_service_t disp = IO_OBJECT_NULL;
+    int elapsed = 0;
+    while (elapsed < timeout_ms) {
+        disp = find_nvrm_backlight_display();
+        if (disp != IO_OBJECT_NULL)
+            break;
+        usleep(150000);
+        elapsed += 150;
+    }
+    if (disp == IO_OBJECT_NULL) {
+        printf("sync-bl: dGPU AppleBacklightDisplay not found after %d ms (NVRAM pre-seeded to %d/65535)\n",
+               timeout_ms, level);
+        return;
+    }
+    ds_set_brightness_if_avail(builtin_id, f);
+    (void)IODisplaySetFloatParameter(disp, kNilOptions, CFSTR(kIODisplayBrightnessKey), f);
+    usleep(800000);
+    float cur = -1.0f;
+    if (IODisplayGetFloatParameter(disp, kNilOptions, CFSTR(kIODisplayBrightnessKey), &cur) != kIOReturnSuccess ||
+        fabs((double)cur - (double)f) > 0.02) {
+        ds_set_brightness_if_avail(builtin_id, f);
+        (void)IODisplaySetFloatParameter(disp, kNilOptions, CFSTR(kIODisplayBrightnessKey), f);
+    }
+    IOObjectRelease(disp);
+    double hw_pct = 5.0 + 95.0 * ((double)level / 65535.0);
+    printf("sync-bl: dGPU level=%d/65535 (%.4f, target hw ~%.1f%%)\n", level, (double)f, hw_pct);
+}
+
+struct saved_builtin_mode {
+    CGDirectDisplayID old_id;
+    size_t w, h, pw, ph;
+    double hz;
+    bool valid;
+};
+
+static void capture_builtin_mode(struct saved_builtin_mode *out)
+{
+    memset(out, 0, sizeof(*out));
+    CGDirectDisplayID ids[16];
+    uint32_t cnt = 0;
+    if (CGGetOnlineDisplayList(16, ids, &cnt) != kCGErrorSuccess)
+        return;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (!CGDisplayIsBuiltin(ids[i]))
+            continue;
+        CGDisplayModeRef cur = CGDisplayCopyDisplayMode(ids[i]);
+        if (!cur)
+            continue;
+        out->old_id = ids[i];
+        out->w = CGDisplayModeGetWidth(cur);
+        out->h = CGDisplayModeGetHeight(cur);
+        out->pw = CGDisplayModeGetPixelWidth(cur);
+        out->ph = CGDisplayModeGetPixelHeight(cur);
+        out->hz = CGDisplayModeGetRefreshRate(cur);
+        out->valid = (out->w > 0 && out->h > 0);
+        CFRelease(cur);
+        printf("capture-mode: id=0x%x %zux%zu (px %zux%zu) @ %.2f Hz\n",
+               (unsigned)out->old_id, out->w, out->h, out->pw, out->ph, out->hz);
+        return;
+    }
+}
+
+static int cmd_sync_mode_once(int argc, char **argv)
+{
+    if (argc != 10)
+        return 1;
+    CGDirectDisplayID old_id = (CGDirectDisplayID)strtoul(argv[0], NULL, 0);
+    size_t target_w = (size_t)strtoull(argv[1], NULL, 10);
+    size_t target_h = (size_t)strtoull(argv[2], NULL, 10);
+    size_t target_pw = (size_t)strtoull(argv[3], NULL, 10);
+    size_t target_ph = (size_t)strtoull(argv[4], NULL, 10);
+    double target_hz = (double)strtoll(argv[5], NULL, 10) / 1000.0;
+    bool allow_same_id = (atoi(argv[6]) != 0);
+    bool allow_fallback = (atoi(argv[7]) != 0);
+    int id_fd = atoi(argv[8]);
+    int dgpu_bl_level = atoi(argv[9]);
+
+    CGDirectDisplayID ids[16];
+    uint32_t cnt = 0;
+    CGDirectDisplayID new_id = 0;
+    if (CGGetOnlineDisplayList(16, ids, &cnt) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (CGDisplayIsBuiltin(ids[i])) {
+                new_id = ids[i];
+                break;
+            }
+        }
+    }
+    if (new_id == 0) {
+        if (id_fd > 2)
+            close(id_fd);
+        return 10;
+    }
+    if (new_id == old_id && !allow_same_id) {
+        if (id_fd > 2)
+            close(id_fd);
+        return 11;
+    }
+    if (id_fd > 2) {
+        uint32_t v = (uint32_t)new_id;
+        (void)write(id_fd, &v, sizeof(v));
+        close(id_fd);
+    }
+
+    if (dgpu_bl_level >= 0) {
+        int lvl = dgpu_bl_level > 65535 ? 65535 : dgpu_bl_level;
+        ds_set_brightness_if_avail(new_id, (float)lvl / 65535.0f);
+    }
+    if (target_w == 0 || target_h == 0)
+        return 0;
+
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(new_id);
+    const void *keys[1] = { kCGDisplayShowDuplicateLowResolutionModes };
+    const void *vals[1] = { kCFBooleanTrue };
+    CFDictionaryRef opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(new_id, opts);
+    if (opts)
+        CFRelease(opts);
+    if (!cur || !modes || CFArrayGetCount(modes) == 0) {
+        if (cur)
+            CFRelease(cur);
+        if (modes)
+            CFRelease(modes);
+        return 12;
+    }
+
+    bool want_hidpi = (target_pw > target_w);
+    CFIndex n = CFArrayGetCount(modes);
+    int best_tier = 4;
+    long best_dist = LONG_MAX;
+    double best_hz = -1.0;
+    double best_hz_diff = 1e9;
+    bool best_hz_ge = false;
+    CGDisplayModeRef best_mode = NULL;
+
+    for (CFIndex i = 0; i < n; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!m)
+            continue;
+        size_t w = CGDisplayModeGetWidth(m);
+        size_t h = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        size_t ph = CGDisplayModeGetPixelHeight(m);
+        double hz = CGDisplayModeGetRefreshRate(m);
+        bool is_hidpi = (pw > w);
+        int tier = 4;
+        long dist = labs((long)w - (long)target_w) + labs((long)h - (long)target_h);
+        if (w == target_w && h == target_h && pw == target_pw && ph == target_ph)
+            tier = 1;
+        else if (w == target_w && h == target_h && is_hidpi == want_hidpi)
+            tier = 2;
+        else if (is_hidpi == want_hidpi)
+            tier = 3;
+        else
+            continue;
+
+        bool take = false;
+        if (tier < best_tier) {
+            take = true;
+        } else if (tier == best_tier) {
+            if (tier == 1) {
+                bool hz_ge = (hz >= target_hz - 1.0);
+                double hz_diff = fabs(hz - target_hz);
+                if (hz_ge && !best_hz_ge)
+                    take = true;
+                else if (hz_ge == best_hz_ge) {
+                    if (hz_ge ? (hz_diff < best_hz_diff - 0.1) : (hz > best_hz + 0.1))
+                        take = true;
+                }
+            } else if (tier == 2) {
+                if (hz > best_hz + 0.1)
+                    take = true;
+            } else if (tier == 3) {
+                if (dist < best_dist || (dist == best_dist && hz > best_hz + 0.1))
+                    take = true;
+            }
+        }
+        if (take) {
+            best_tier = tier;
+            best_dist = dist;
+            best_hz = hz;
+            best_hz_diff = fabs(hz - target_hz);
+            best_hz_ge = (hz >= target_hz - 1.0);
+            best_mode = m;
+        }
+    }
+
+    if (!best_mode) {
+        if (!allow_fallback) {
+            CFRelease(modes);
+            CFRelease(cur);
+            return 13;
+        }
+        printf("sync-mode: id=0x%x no matching mode for %zux%zu (px %zux%zu) among %ld modes\n",
+               (unsigned)new_id, target_w, target_h, target_pw, target_ph, (long)n);
+        CFRelease(modes);
+        CFRelease(cur);
+        return 2;
+    }
+    if (best_tier > 1 && !allow_fallback) {
+        CFRelease(modes);
+        CFRelease(cur);
+        return 13;
+    }
+
+    size_t bw = CGDisplayModeGetWidth(best_mode);
+    size_t bh = CGDisplayModeGetHeight(best_mode);
+    size_t bpw = CGDisplayModeGetPixelWidth(best_mode);
+    size_t bph = CGDisplayModeGetPixelHeight(best_mode);
+    double bhz = CGDisplayModeGetRefreshRate(best_mode);
+    bool already = CGDisplayModeGetWidth(cur) == bw &&
+                   CGDisplayModeGetHeight(cur) == bh &&
+                   CGDisplayModeGetPixelWidth(cur) == bpw &&
+                   CGDisplayModeGetPixelHeight(cur) == bph &&
+                   fabs(CGDisplayModeGetRefreshRate(cur) - bhz) < 0.5;
+    int rc = 0;
+    if (already) {
+        printf("sync-mode: id=0x%x already at %zux%zu (px %zux%zu) @ %.2f Hz (tier=%d)\n",
+               (unsigned)new_id, bw, bh, bpw, bph, bhz, best_tier);
+    } else {
+        CGDisplayConfigRef cfg = NULL;
+        CGError e1 = CGBeginDisplayConfiguration(&cfg);
+        CGError e2 = (e1 == kCGErrorSuccess) ? CGConfigureDisplayWithDisplayMode(cfg, new_id, best_mode, NULL) : e1;
+        CGError e3 = (e2 == kCGErrorSuccess) ? CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently) : e2;
+        if (e2 != kCGErrorSuccess && cfg)
+            CGCancelDisplayConfiguration(cfg);
+        printf("sync-mode: id=0x%x -> %zux%zu (px %zux%zu) @ %.2f Hz (tier=%d, err=%d/%d/%d)\n",
+               (unsigned)new_id, bw, bh, bpw, bph, bhz, best_tier, (int)e1, (int)e2, (int)e3);
+        rc = (e1 == kCGErrorSuccess && e2 == kCGErrorSuccess && e3 == kCGErrorSuccess) ? 0 : 14;
+    }
+    CFRelease(modes);
+    CFRelease(cur);
+    return rc;
+}
+
+static int spawn_sync_mode_once(const char *exe,
+                                const struct saved_builtin_mode *saved,
+                                int allow_same_id,
+                                int allow_fallback,
+                                int dgpu_bl_level,
+                                CGDirectDisplayID *out_id)
+{
+    fflush(stdout);
+    fflush(stderr);
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return -1;
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+
+    char a_old[32], a_w[32], a_h[32], a_pw[32], a_ph[32], a_hz[32];
+    char a_same[8], a_fb[8], a_fd[16], a_bl[16];
+    snprintf(a_old, sizeof(a_old), "0x%x", (unsigned)saved->old_id);
+    snprintf(a_w, sizeof(a_w), "%zu", saved->valid ? saved->w : 0);
+    snprintf(a_h, sizeof(a_h), "%zu", saved->valid ? saved->h : 0);
+    snprintf(a_pw, sizeof(a_pw), "%zu", saved->valid ? saved->pw : 0);
+    snprintf(a_ph, sizeof(a_ph), "%zu", saved->valid ? saved->ph : 0);
+    snprintf(a_hz, sizeof(a_hz), "%lld", saved->valid ? llround(saved->hz * 1000.0) : 0LL);
+    snprintf(a_same, sizeof(a_same), "%d", allow_same_id);
+    snprintf(a_fb, sizeof(a_fb), "%d", allow_fallback);
+    snprintf(a_fd, sizeof(a_fd), "%d", pfd[1]);
+    snprintf(a_bl, sizeof(a_bl), "%d", dgpu_bl_level);
+
+    char *argv[] = {
+        (char *)exe,
+        (char *)"_sync-mode-once",
+        a_old, a_w, a_h, a_pw, a_ph, a_hz, a_same, a_fb, a_fd, a_bl,
+        NULL
+    };
+    pid_t pid = -1;
+    int sp = posix_spawn(&pid, exe, NULL, NULL, argv, environ);
+    close(pfd[1]);
+    if (sp != 0) {
+        close(pfd[0]);
+        return -1;
+    }
+    uint32_t id = 0;
+    ssize_t r = read(pfd[0], &id, sizeof(id));
+    close(pfd[0]);
+    if (r == (ssize_t)sizeof(id) && id != 0 && out_id)
+        *out_id = (CGDirectDisplayID)id;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void wait_and_restore_builtin_mode(const struct saved_builtin_mode *saved,
+                                          CGDirectDisplayID *out_new_id,
+                                          int dgpu_bl_level,
+                                          int timeout_ms)
+{
+    if (out_new_id)
+        *out_new_id = 0;
+    char exe[PATH_MAX];
+    uint32_t exe_sz = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &exe_sz) != 0)
+        snprintf(exe, sizeof(exe), "/usr/local/bin/legion-mux");
+
+    CGDirectDisplayID discovered_id = 0;
+    int rc = -1;
+    int elapsed = 0;
+    for (elapsed = 0; elapsed < timeout_ms; elapsed += 250) {
+        int allow_same_id = (elapsed >= 3000) ? 1 : 0;
+        int allow_fallback = (elapsed >= 4000) ? 1 : 0;
+        rc = spawn_sync_mode_once(exe, saved, allow_same_id, allow_fallback,
+                                  dgpu_bl_level, &discovered_id);
+        if (rc == 0 || rc == 2)
+            break;
+        usleep(250000);
+    }
+    if (rc == 0 && saved->valid) {
+        usleep(1200000);
+        (void)spawn_sync_mode_once(exe, saved, 1, 1, dgpu_bl_level, &discovered_id);
+    } else if (rc != 0) {
+        printf("sync-mode: incomplete after %d ms (rc=%d, new_id=0x%x)\n",
+               elapsed, rc, (unsigned)discovered_id);
+    }
+    if (out_new_id)
+        *out_new_id = discovered_id;
+}
+
 static int cmd_switch(enum mux_owner target, enum mux_path req_path, bool dry_run, bool use_lrst)
 {
     struct full_status fs;
@@ -668,10 +1136,21 @@ static int cmd_switch(enum mux_owner target, enum mux_path req_path, bool dry_ru
     bool use_panel_park = fs.have_xeflip_panel_park;
     bool restore_xeflip = (!use_panel_park && fs.xeflip == 1);
     int saved_bl_raw = fs.xifb_bl_raw;
+    struct saved_builtin_mode saved_mode;
+    memset(&saved_mode, 0, sizeof(saved_mode));
+    if (!dry_run)
+        capture_builtin_mode(&saved_mode);
 
     if (target == MUX_OWNER_DGPU) {
-        if (!dry_run && fs.xifb_parked == 0 && fs.xifb_bl_raw > 50)
-            save_igpu_bl(fs.xifb_bl_raw);
+        bool have_dgpu_bl = false;
+        int dgpu_bl = -1;
+        if (!dry_run && fs.xifb_parked == 0 && fs.xifb_bl_raw >= 0) {
+            if (fs.xifb_bl_raw > 50)
+                save_igpu_bl(fs.xifb_bl_raw);
+            dgpu_bl = igpu_raw_to_dgpu_level(fs.xifb_bl_raw);
+            have_dgpu_bl = true;
+            (void)write_nvrm_backlight_nvram(dgpu_bl);
+        }
         if (use_panel_park) {
             if (sysctl_set_int("debug.nvaccel_xeflip_panel_park", 1, dry_run) != 0)
                 goto fail_i2d;
@@ -717,6 +1196,12 @@ static int cmd_switch(enum mux_owner target, enum mux_path req_path, bool dry_ru
 
         if (!wait_for_nv_owner(dry_run, 4000))
             goto fail_i2d;
+        if (!dry_run) {
+            CGDirectDisplayID new_disp_id = 0;
+            wait_and_restore_builtin_mode(&saved_mode, &new_disp_id, have_dgpu_bl ? dgpu_bl : -1, 6500);
+            if (have_dgpu_bl)
+                apply_dgpu_brightness(new_disp_id, dgpu_bl, 4000);
+        }
         mux_fsm_complete(&fsm, 0);
         printf("to-dgpu: OK\n");
         rc = 0;
@@ -731,6 +1216,10 @@ fail_i2d:
         rc = 5;
         goto out;
     } else {
+        int dgpu_bl = -1;
+        int target_igpu_bl = -1;
+        if (!dry_run && read_dgpu_brightness_level(&dgpu_bl))
+            target_igpu_bl = dgpu_level_to_igpu_raw(dgpu_bl);
         (void)mux_fsm_advance(&fsm, MUX_PHASE_HW_SWITCH, MUX_STEP_PRE_GSP);
         if (fs.have_nvrmfb_mux_blank) {
             (void)sysctl_set_int("debug.nvrmfb_mux_blank", 1, dry_run);
@@ -775,7 +1264,11 @@ fail_i2d:
         if (!dry_run) {
             int cur_bl = -1;
             usleep(200000);
-            if (!sysctl_get_int("debug.xeintelfb_brightness", &cur_bl) || cur_bl <= 50) {
+            if (target_igpu_bl >= 50) {
+                (void)sysctl_set_int("debug.xeintelfb_brightness", target_igpu_bl, dry_run);
+                save_igpu_bl(target_igpu_bl);
+                printf("sync-bl: iGPU raw=%d (from dGPU level=%d/65535)\n", target_igpu_bl, dgpu_bl);
+            } else if (!sysctl_get_int("debug.xeintelfb_brightness", &cur_bl) || cur_bl <= 50) {
                 int fallback = load_igpu_bl();
                 (void)sysctl_set_int("debug.xeintelfb_brightness", fallback > 50 ? fallback : 350, dry_run);
             }
@@ -784,6 +1277,10 @@ fail_i2d:
             (void)sysctl_set_int("debug.nvaccel_xeflip_panel_park", 0, dry_run);
         if (fs.xeflip == 0)
             (void)sysctl_set_int("debug.nvaccel_xeflip", 1, dry_run);
+        if (!dry_run) {
+            CGDirectDisplayID new_disp_id = 0;
+            wait_and_restore_builtin_mode(&saved_mode, &new_disp_id, -1, 6500);
+        }
         mux_fsm_complete(&fsm, 0);
         printf("to-igpu: OK\n");
         rc = 0;
@@ -1311,6 +1808,8 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *cmd = argv[1];
+    if (strcmp(cmd, "_sync-mode-once") == 0)
+        return cmd_sync_mode_once(argc - 2, argv + 2);
     if (strcmp(cmd, "app") == 0)
         return cmd_app(argc - 2, argv + 2);
     bool dry_run = false;

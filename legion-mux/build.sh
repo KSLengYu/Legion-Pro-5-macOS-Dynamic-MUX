@@ -10,7 +10,7 @@ mkdir -p "$DIST"
 xcrun clang -arch x86_64 -isysroot "$SDK" -O2 -Wall -Wextra -Werror \
   -I"$ROOT/mux-core" \
   "$R/legion-mux.c" \
-  -framework CoreFoundation -framework IOKit \
+  -framework CoreFoundation -framework CoreGraphics -framework IOKit \
   -o "$DIST/legion-mux"
 xcrun clang -O2 -Wall -Wextra -Werror \
   -I"$ROOT/mux-core" \
